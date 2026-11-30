@@ -1,4 +1,4 @@
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any, Literal, Self, overload
 from weakref import WeakSet
 
@@ -216,10 +216,15 @@ class Effect[T](BaseComputation[T]):
 
 
 class Batch:
+    capture_nested = False
+
     def __init__(self, force_flush=True, *, context: Context | None = None):
         self.callbacks = set[BaseComputation]()
         self.force_flush = force_flush
         self.context = context or default_context
+
+    def schedule(self, callbacks: Iterable[BaseComputation]):
+        self.callbacks.update(callbacks)
 
     def flush(self):
         triggered = set()

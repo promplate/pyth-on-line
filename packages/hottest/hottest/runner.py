@@ -1,9 +1,11 @@
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from time import perf_counter
 from traceback import TracebackException
-from typing import override
+from typing import Literal, override
 
+import pytest
 from termcolor import colored
 
 from ._vendored_reactivity.hmr.core import HMR_CONTEXT
@@ -12,6 +14,7 @@ from ._vendored_reactivity.primitives import Effect
 
 @dataclass(frozen=True)
 class TestResult:
+    outcome: Literal["PASS", "FAIL", "SKIP", "XFAIL"]
     duration: float
     error: TracebackException | None = None
 
@@ -64,10 +67,13 @@ class TestRunner:
                 start = perf_counter()
                 try:
                     test.execute()
-                except Exception as exc:
-                    result = TestResult(perf_counter() - start, TracebackException.from_exception(exc))
+                except pytest.exit.Exception:
+                    raise
+                except (Exception, pytest.fail.Exception, pytest.skip.Exception) as exc:
+                    outcome = "SKIP" if isinstance(exc, pytest.skip.Exception) else "XFAIL" if isinstance(exc, pytest.xfail.Exception) else "FAIL"
+                    result = TestResult(outcome, perf_counter() - start, TracebackException.from_exception(exc))
                 else:
-                    result = TestResult(perf_counter() - start)
+                    result = TestResult("PASS", perf_counter() - start)
                 self.results[test] = result
                 completed.add(test)
         finally:
@@ -77,17 +83,27 @@ class TestRunner:
 
     def render(self, completed: set[TestTask]):
         print("\nLast completed test results:")
+        colors = {"PASS": "green", "FAIL": "red", "SKIP": "yellow", "XFAIL": "yellow"}
         for test in self.tests:
             if (result := self.results.get(test)) is None:
                 continue
-            status = colored("FAIL", "red") if result.error else colored("PASS", "green")
+            status = colored(result.outcome, colors[result.outcome])
             cached = " (cached)" if test not in completed else ""
             print(f"{test.name} {status} {result.duration:.3f}s{cached}")
             if result.error:
-                print("".join(result.error.format()).rstrip())
+                details = result.error.format() if result.outcome == "FAIL" else result.error.format_exception_only()
+                print("".join(details).rstrip())
 
-        failed = sum(result.error is not None for result in self.results.values())
-        print(f"{len(self.results) - failed} passed, {failed} failed; {len(completed)} ran this update", flush=True)
+        counts = Counter(result.outcome for result in self.results.values())
+        summary = f"{counts['PASS']} passed, {counts['FAIL']} failed"
+        for outcome, label in (("SKIP", "skipped"), ("XFAIL", "xfailed")):
+            if counts[outcome]:
+                summary += f", {counts[outcome]} {label}"
+        print(f"{summary}; {len(completed)} ran this update", flush=True)
+
+    def report_pending(self):
+        if self.pending:
+            print(f"{len(self.pending)} test(s) queued for the next file change.", flush=True)
 
     def dispose(self):
         for test in self.tests:

@@ -16,7 +16,8 @@ class Context(NamedTuple):
     async_execution_context: ContextVar[Context | None]
 
     def schedule_callbacks(self, callbacks: Iterable[BaseComputation]):
-        self.batches[-1].callbacks.update(callbacks)
+        batch = next((batch for batch in reversed(self.batches) if batch.capture_nested), self.batches[-1])
+        batch.schedule(callbacks)
 
     @contextmanager
     def enter(self, computation: BaseComputation):

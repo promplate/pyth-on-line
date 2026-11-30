@@ -239,6 +239,10 @@ def get_path_module_map():
     return {**ReactiveModule.instances}
 
 
+def get_module_loaders():
+    return {path: module.load for path, module in get_path_module_map().items()}
+
+
 class ErrorFilter:
     def __init__(self, *exclude_filenames: str):
         self.exclude_filenames = set(exclude_filenames)
@@ -296,12 +300,9 @@ class BaseReloader:
         self.on_changes({Path(file).resolve() for type, file in events if type is not Change.deleted})
 
     def on_changes(self, files: set[Path]):
-        call_pre_reload_hooks()
-        self._reload_files(files)
-        call_post_reload_hooks()
-
-    def _reload_files(self, files: set[Path]):
         path2module = get_path_module_map()
+
+        call_pre_reload_hooks()
 
         with self.error_filter, HMR_CONTEXT.batch():
             for path in files:
@@ -309,6 +310,8 @@ class BaseReloader:
                     module.load.invalidate()
                 else:
                     notify(path)
+
+        call_post_reload_hooks()
 
     @cached_property
     def _stop_event(self):

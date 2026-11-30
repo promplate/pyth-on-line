@@ -7,7 +7,7 @@ from textwrap import dedent
 _CYCLE_END = "--- hottest cycle finished ---\n"
 
 
-def run_hottest(tmp_path: Path, files: dict[str, str], changes: tuple[dict[str, str | None], ...] = (), after: str = ""):
+def run_hottest(tmp_path: Path, files: dict[str, str], changes: tuple[dict[str, str | None], ...] = (), after: str = "", *, setup: str = ""):
     for name, source in files.items():
         path = tmp_path / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -15,7 +15,8 @@ def run_hottest(tmp_path: Path, files: dict[str, str], changes: tuple[dict[str, 
 
     # Drive the real CLI through its watcher without filesystem timing races.
     # A None source delivers an event for an edit already made by a test.
-    script = dedent(f"""
+    script = (
+        dedent(f"""
         import runpy
         from pathlib import Path
 
@@ -31,8 +32,11 @@ def run_hottest(tmp_path: Path, files: dict[str, str], changes: tuple[dict[str, 
                 print({_CYCLE_END!r}, end="", flush=True)
 
         watchfiles.watch = watch
-        runpy.run_module("hottest", run_name="__main__")
-        """) + dedent(after)
+        """)
+        + dedent(setup)
+        + '\nrunpy.run_module("hottest", run_name="__main__")\n'
+        + dedent(after)
+    )
     package = str(Path(__file__).resolve().parents[2] / "packages" / "hottest")
     env = os.environ | {"PYTHONPATH": os.pathsep.join(filter(None, (package, os.environ.get("PYTHONPATH")))), "NO_COLOR": "1"}
     result = subprocess.run([sys.executable, "-c", script], cwd=tmp_path, env=env, text=True, capture_output=True, timeout=30)

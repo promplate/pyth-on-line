@@ -5,10 +5,9 @@ from pathlib import Path
 from typing import override
 
 from . import find_fixtures, find_test_functions, find_test_root, run_test
-from ._vendored_reactivity.hmr.core import HMR_CONTEXT, ReactiveModule, SyncReloader, get_path_module_map
+from ._vendored_reactivity.hmr.core import ReactiveModule, SyncReloader
 from ._vendored_reactivity.hmr.hooks import call_post_reload_hooks, call_pre_reload_hooks
-from ._vendored_reactivity.hmr.utils import load
-from ._vendored_reactivity.primitives import Effect
+from .reload import reload_sources
 from .runner import TestRunner
 
 
@@ -44,30 +43,16 @@ class Reloader(SyncReloader):
     def run_entry_file(self):
         self.runner.run_pending()
 
-    def load_modules(self):
-        seen: set[ReactiveModule] = set()
-        while modules := set(get_path_module_map().values()) - seen:
-            for module in modules:
-                # A failed module must not prevent the other loaders from being
-                # tracked. The error remains visible above the last test results.
-                with self.error_filter:
-                    load(module)
-            seen.update(modules)
-
     @override
     def on_changes(self, files: set[Path]):
         print("\033c", end="", flush=True)
         call_pre_reload_hooks()
-        observer = Effect(self.load_modules, call_immediately=False, context=HMR_CONTEXT)
-        observer.reactivity_loss_strategy = "ignore"  # An empty suite has no modules to track.
-        with observer:
-            # Keep even dormant imported loaders pulled during the source update.
-            # This settles their changes before any test runs. Dispose the observer
-            # before testing so runtime writes do not make dormant loaders eager.
-            observer()
-            self._reload_files(files)
-        self.run_entry_file()
+        if reload_sources(files, self.error_filter):
+            self.run_entry_file()
+        else:
+            self.runner.render(set())
         call_post_reload_hooks()
+        self.runner.report_pending()
 
     @override
     def keep_watching_until_interrupt(self):
@@ -76,6 +61,7 @@ class Reloader(SyncReloader):
                 call_pre_reload_hooks()
                 self.run_entry_file()
                 call_post_reload_hooks()
+                self.runner.report_pending()
                 self.start_watching()
         finally:
             self.runner.dispose()
