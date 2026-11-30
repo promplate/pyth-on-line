@@ -7,6 +7,7 @@ from typing import override
 from . import find_fixtures, find_test_functions, find_test_root, run_test
 from ._vendored_reactivity.hmr.core import ReactiveModule, SyncReloader
 from ._vendored_reactivity.hmr.hooks import call_post_reload_hooks, call_pre_reload_hooks
+from ._vendored_reactivity.primitives import BaseComputation
 from .reload import reload_sources
 from .runner import TestRunner
 
@@ -38,6 +39,7 @@ class Reloader(SyncReloader):
             sys.path.insert(0, str(rootdir))
         super().__init__("")
         self.runner = _collect_tests(rootdir)
+        self.deferred_reloads: set[BaseComputation] = set()
 
     @override
     def run_entry_file(self):
@@ -47,7 +49,7 @@ class Reloader(SyncReloader):
     def on_changes(self, files: set[Path]):
         print("\033c", end="", flush=True)
         call_pre_reload_hooks()
-        if reload_sources(files, self.error_filter):
+        if reload_sources(files, self.error_filter, self.deferred_reloads):
             self.run_entry_file()
         else:
             self.runner.render(set())
@@ -65,6 +67,7 @@ class Reloader(SyncReloader):
                 self.start_watching()
         finally:
             self.runner.dispose()
+            self.deferred_reloads.clear()
 
 
 def main():

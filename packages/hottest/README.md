@@ -10,7 +10,9 @@ Fixture setup, test bodies, and teardown can write reactive state without schedu
 
 The report shows the last completed result for every collected test. Results reused from an earlier round are marked `cached`, so an unaffected failure remains visible when another test reruns. Reload/import errors are reported separately; these cached results describe previous executions, not validation of a failed source update.
 
-Each module-load error is isolated so other changes in the same batch are still processed. Cyclic updates may run again to settle; if a computation executes more than 100 times in one source round, hottest reports the cycle and defers pending tests until the next file change.
+Each module-load error is isolated so other changes in the same batch are still processed. A failed import retains its dependency: repairing the provider retries the interrupted consumer even if the provider restores the same value.
+
+Explicit nested batches flush application effects before returning to the module body. Invalidations received during a source computation are preserved so it can run again to settle. If a derived computation exceeds 100 scheduled evaluations in one source round, hottest reports the cycle and defers unfinished source work and test notifications until the next file change. This includes computations interrupted by a nested batch.
 
 `post_reload` hooks run after the test pass. Tests invalidated by those hooks are queued for the next file change, and the report prints the pending count. Each test still executes at most once per file-change round.
 

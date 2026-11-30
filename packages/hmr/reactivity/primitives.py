@@ -227,6 +227,18 @@ class Batch:
         self.callbacks.update(callbacks)
 
     def flush(self):
+        parent = None
+        for batch in self.context.batches:
+            if batch is self:
+                break
+            if batch.capture_nested:
+                parent = batch
+        if parent is not None:
+            parent.schedule(self.callbacks)
+            self.callbacks.clear()
+            parent.flush()
+            return
+
         triggered = set()
         while self.callbacks:
             callbacks = self.callbacks - triggered
@@ -275,10 +287,9 @@ class Derived[T](BaseDerived[T]):
 
     def recompute(self):
         with self._enter():
-            try:
-                value = self.fn()
-            finally:
-                self.dirty = False
+            # Notifications received during evaluation must survive its return.
+            self.dirty = False
+            value = self.fn()
             if self._check_equality and _equal(value, self._value):
                 return
             if self._value is self.UNSET:

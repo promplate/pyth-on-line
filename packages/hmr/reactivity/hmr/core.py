@@ -31,8 +31,17 @@ def is_called_internally(*, extra_depth=0) -> bool:
 
 
 class Name(Signal, BaseDerived):
+    failed_read = False
+
     def get(self, track=True):
-        self._sync_dirty_deps()
+        try:
+            self._sync_dirty_deps()
+        except BaseException:
+            # Failed imports still need a dependency to retry after recovery.
+            if track:
+                self.track()
+            self.failed_read = True
+            raise
         return super().get(track)
 
 
@@ -55,6 +64,14 @@ class NamespaceProxy(Proxy):
                 # a module's loader shouldn't subscribe its variables
                 signal.subscribers.remove(self.module.load)
                 self.module.load.dependencies.remove(signal)
+
+    def notify_recovered(self):
+        for signal in list(self._keys.values()):
+            assert isinstance(signal, Name)
+            if signal.failed_read:
+                # Recovery must retry readers even if the value stayed equal.
+                signal.failed_read = False
+                signal.notify()
 
 
 STATIC_ATTRS = frozenset(("__path__", "__dict__", "__spec__", "__name__", "__file__", "__loader__", "__package__", "__cached__"))
@@ -105,6 +122,7 @@ class ReactiveModule(ModuleType):
             self.__doc__ = get_docstring(ast)
             exec(code, self.__namespace, self.__namespace_proxy)  # https://github.com/python/cpython/issues/121306
             self.__namespace_proxy.update(self.__namespace)
+            self.__namespace_proxy.notify_recovered()
         finally:
             load = self.__load
             assert ismethod(load.fn)  # for type narrowing
