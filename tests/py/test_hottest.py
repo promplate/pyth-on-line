@@ -65,7 +65,7 @@ def test_hottest_does_not_reenter_mutating_test(tmp_path: Path):
 
 
 def test_hottest_monkeypatch_setup_and_teardown_do_not_schedule_tests(tmp_path: Path):
-    initial, _ = run_hottest(
+    initial, updated, _ = run_hottest(
         tmp_path,
         {
             "state.py": "flag = False\n",
@@ -82,6 +82,7 @@ def test_hottest_monkeypatch_setup_and_teardown_do_not_schedule_tests(tmp_path: 
                     assert state.flag is True
                 """,
         },
+        changes=({"unrelated.txt": "changed"},),
         after="import state\nassert state.flag is False\n",
     )
     assert initial.count("BODY observe") == 1
@@ -89,6 +90,7 @@ def test_hottest_monkeypatch_setup_and_teardown_do_not_schedule_tests(tmp_path: 
     assert "test_patch.test_observe PASS" in initial
     assert "test_patch.test_patch PASS" in initial
     assert "FAIL" not in initial
+    assert "BODY" not in updated
 
 
 def test_hottest_preserves_application_effects(tmp_path: Path):
@@ -153,7 +155,7 @@ def test_hottest_tracks_selective_and_conditional_dependencies(tmp_path: Path):
     for output, bodies in zip(cycles, expected, strict=False):
         # The old CLI printed a test name before its body; retain only the marker.
         actual = [line[line.index("BODY ") :] for line in output.splitlines() if "BODY " in line]
-        assert sorted(actual) == sorted(bodies), output
+        assert actual == bodies, output
         assert "FAIL" not in output
 
 
@@ -182,7 +184,9 @@ def test_hottest_retains_unaffected_failures(tmp_path: Path):
     assert initial.count("BODY success") == 1
     assert "BODY failure" not in updated
     assert updated.count("BODY success") == 1
-    assert "test_values.test_failure FAIL" in updated
+    failure_line = next(line for line in updated.splitlines() if line.startswith("test_values.test_failure FAIL"))
+    assert failure_line.endswith(" (cached)")
+    assert "assert failing.value == 1" in updated
     assert "test_values.test_success PASS" in updated
 
 

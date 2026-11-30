@@ -84,7 +84,7 @@ class TestRunner:
             cached = " (cached)" if test not in completed else ""
             print(f"{test.name} {status} {result.duration:.3f}s{cached}")
             if result.error:
-                print("".join(result.error.format_exception_only()).rstrip())
+                print("".join(result.error.format()).rstrip())
 
         failed = sum(result.error is not None for result in self.results.values())
         print(f"{len(self.results) - failed} passed, {failed} failed; {len(completed)} ran this update", flush=True)
