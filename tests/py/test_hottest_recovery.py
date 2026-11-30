@@ -53,8 +53,8 @@ def test_hottest_preserves_test_notifications_when_reload_cycle_aborts(tmp_path:
     assert "test_tag.test_tag FAIL" in unrelated and "(cached)" in unrelated
 
 
-@pytest.mark.parametrize("lazy_pull", (False, True))
-def test_hottest_resumes_loaders_interrupted_by_nested_reload_abort(tmp_path: Path, lazy_pull: bool):
+@pytest.mark.parametrize(("lazy_pull", "catch_cycle"), ((False, False), (True, False), (False, True)))
+def test_hottest_resumes_loaders_interrupted_by_nested_reload_abort(tmp_path: Path, lazy_pull: bool, catch_cycle: bool):
     entry = "driver" if lazy_pull else "trigger"
     files = {
         f"{entry}.py": "completed = 0\n",
@@ -70,7 +70,10 @@ def test_hottest_resumes_loaders_interrupted_by_nested_reload_abort(tmp_path: Pa
                 assert entry.completed == 0
             """,
     }
-    trigger_source = "from hottest._vendored_reactivity.hmr.core import HMR_CONTEXT\nwith HMR_CONTEXT.batch():\n    pass\ncompleted = 2\n"
+    batch = "with HMR_CONTEXT.batch(): pass"
+    if catch_cycle:
+        batch = f"try:\n    {batch}\nexcept RuntimeError:\n    pass"
+    trigger_source = f"from hottest._vendored_reactivity.hmr.core import HMR_CONTEXT\n{batch}\ncompleted = 2\n"
     changed: dict[str, str | None] = {
         "trigger.py": trigger_source,
         "left.py": "from right import value\nvalue += 1\n",
@@ -91,7 +94,7 @@ def test_hottest_resumes_loaders_interrupted_by_nested_reload_abort(tmp_path: Pa
     )
     assert "BODY completed 0" in initial
     assert "test_completed.test_completed PASS" in initial
-    assert "RELOAD ERROR ReloadCycleError" in failed
+    assert failed.count("RELOAD ERROR ReloadCycleError") == 1
     assert "BODY completed" not in failed
     # Only the cyclic files change again. The interrupted loaders must be retained
     # so their unfinished assignments resume and invalidate the old cached PASS.

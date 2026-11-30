@@ -22,7 +22,7 @@ class ReloadBatch(Batch):
         self.executions: Counter[BaseComputation] = Counter()
         self.deferred = deferred
         self.resumed = set(deferred)
-        self.aborted = False
+        self.cycle_error: ReloadCycleError | None = None
 
     @override
     def schedule(self, callbacks: Iterable[BaseComputation]):
@@ -49,10 +49,8 @@ class ReloadBatch(Batch):
 
     @override
     def flush(self):
-        if self.aborted:
-            return
         triggered = set()
-        while not self.aborted and (candidates := self.callbacks - (active := set(self.context.leaf.current_computations))):
+        while self.cycle_error is None and (candidates := self.callbacks - (active := set(self.context.leaf.current_computations))):
             # Follow the whole dependency chain, including Name -> module loader.
             # A short import path must not outrun a longer path into the same module.
             computation = next((item for item in candidates if not self.has_pending_upstream(item, active)), next(iter(candidates)))
@@ -70,9 +68,9 @@ class ReloadBatch(Batch):
                     self.deferred.add(computation)
                     self.deferred.update(active)  # Nested flushes interrupt these computations too.
                     self.callbacks.clear()
-                    self.aborted = True
                     msg = "Source updates did not settle after 100 executions of one computation; tests will wait for the next file change."
-                    raise ReloadCycleError(msg)
+                    self.cycle_error = ReloadCycleError(msg)
+                    raise self.cycle_error
             elif computation in triggered:
                 continue
             triggered.add(computation)
@@ -109,8 +107,8 @@ def reload_sources(files: set[Path], error_filter: ErrorFilter, deferred: set[Ba
                 notify(path)
             while True:
                 batch.flush()
-                if batch.aborted:
-                    return False  # Source code may have caught a nested cycle error.
+                if batch.cycle_error is not None:
+                    raise batch.cycle_error  # Source code may have caught a nested cycle error.
                 # A reload can import more modules. Include their pending changes
                 # before releasing the temporary subscriptions and running tests.
                 observer()
@@ -123,7 +121,7 @@ def reload_sources(files: set[Path], error_filter: ErrorFilter, deferred: set[Ba
             raise
         return False
     finally:
-        if batch.aborted:
+        if batch.cycle_error is not None:
             # Source finally blocks can notify more work while the error unwinds.
             deferred.update(batch.callbacks)
     return True
