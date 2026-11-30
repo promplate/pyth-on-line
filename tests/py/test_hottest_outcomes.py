@@ -66,13 +66,15 @@ def test_hottest_reports_explicit_skip_and_xfail_and_recovers(tmp_path: Path):
 @pytest.mark.parametrize("exception", [KeyboardInterrupt(), SystemExit(7), CancelledError(), pytest.exit.Exception("stop", returncode=8)])
 def test_hottest_propagates_abort_exceptions(exception: BaseException, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "packages" / "hottest"))
+    from hottest import run_test
     from hottest.runner import TestRunner
 
+    @pytest.mark.xfail
     def abort():
         raise exception
 
     runner = TestRunner()
-    runner.add("abort", abort)
+    runner.add("abort", lambda: run_test(abort, {}))
     calls = []
     runner.add("later", lambda: calls.append("later"))
     try:
