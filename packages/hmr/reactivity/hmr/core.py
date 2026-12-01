@@ -3,6 +3,7 @@ import sys
 from ast import get_docstring, parse
 from collections.abc import Callable, Iterable, MutableMapping, Sequence
 from contextlib import suppress
+from contextvars import ContextVar
 from functools import cached_property
 from importlib.abc import Loader, MetaPathFinder
 from importlib.machinery import ModuleSpec
@@ -13,11 +14,11 @@ from site import getsitepackages, getusersitepackages
 from sysconfig import get_paths
 from types import ModuleType, TracebackType
 from typing import Any, Self
-from weakref import WeakValueDictionary
+from weakref import WeakSet, WeakValueDictionary
 
 from .. import derived_method
 from ..context import Context
-from ..primitives import BaseDerived, Derived, Signal
+from ..primitives import BaseComputation, BaseDerived, Derived, Signal, _RetryComputation, read_observer
 from ._common import HMR_CONTEXT
 from .fs import add_filter, notify, setup_fs_audithook
 from .hooks import call_post_reload_hooks, call_pre_reload_hooks
@@ -33,7 +34,9 @@ def is_called_internally(*, extra_depth=0) -> bool:
 class Name(Signal, BaseDerived):
     def get(self, track=True):
         self._sync_dirty_deps()
-        return super().get(track)
+        value = super().get(track)
+        self._validate_read()
+        return value
 
 
 class NamespaceProxy(Proxy):
@@ -90,6 +93,12 @@ class ReactiveModule(ModuleType):
 
     @derived_method(context=HMR_CONTEXT)
     def __load(self):
+        _failed_loads.add(self.__load)
+        scope = _loading.get()
+        token = None
+        if scope is None or not scope.active:
+            scope = _LoadScope()
+            token = _loading.set(scope)
         try:
             file = self.__file
             ast = parse(file.read_text("utf-8"), str(file))
@@ -105,7 +114,11 @@ class ReactiveModule(ModuleType):
             self.__doc__ = get_docstring(ast)
             exec(code, self.__namespace, self.__namespace_proxy)  # https://github.com/python/cpython/issues/121306
             self.__namespace_proxy.update(self.__namespace)
+            _failed_loads.discard(self.__load)
         finally:
+            if token is not None:
+                scope.active = False
+                _loading.reset(token)
             load = self.__load
             assert ismethod(load.fn)  # for type narrowing
             for dep in list(load.dependencies):
@@ -113,6 +126,8 @@ class ReactiveModule(ModuleType):
                     # unsubscribe it because we want invalidation to be fine-grained
                     dep.subscribers.remove(load)
                     load.dependencies.remove(dep)
+            if load in _failed_loads and (observer := read_observer.get()) is not None:
+                observer.on_load_error()
 
     @property
     def load(self):
@@ -142,6 +157,41 @@ class ReactiveModule(ModuleType):
         if is_called_internally():
             return super().__setattr__(name, value)
         self.__namespace_proxy[name] = value
+
+
+_failed_loads: WeakSet[Derived] = WeakSet()
+
+
+class ModuleNotReady(_RetryComputation):
+    pass
+
+
+class _LoadScope:
+    active = True
+
+
+_loading = ContextVar[_LoadScope | None]("source_loading", default=None)
+
+
+def has_failed_load(computation: BaseComputation):
+    if not _failed_loads:
+        return False
+    pending = [computation]
+    visited = set()
+    while pending:
+        current = pending.pop()
+        if current in _failed_loads:
+            return True
+        if current not in visited:
+            visited.add(current)
+            pending.extend(dep for dep in current.dependencies if isinstance(dep, BaseComputation))
+    return False
+
+
+def ensure_valid_sources(computation: BaseDerived):
+    scope = _loading.get()
+    if has_failed_load(computation) and not (scope is not None and scope.active):
+        raise ModuleNotReady
 
 
 class ReactiveModuleLoader(Loader):
@@ -296,6 +346,10 @@ class BaseReloader:
         self.on_changes({Path(file).resolve() for type, file in events if type is not Change.deleted})
 
     def on_changes(self, files: set[Path]):
+        self._reload_files(files)
+        call_post_reload_hooks()
+
+    def _reload_files(self, files: set[Path]):
         path2module = get_path_module_map()
 
         call_pre_reload_hooks()
@@ -306,8 +360,6 @@ class BaseReloader:
                     module.load.invalidate()
                 else:
                     notify(path)
-
-        call_post_reload_hooks()
 
     @cached_property
     def _stop_event(self):

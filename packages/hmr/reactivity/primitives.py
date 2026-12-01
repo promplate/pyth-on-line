@@ -1,8 +1,17 @@
 from collections.abc import Callable
-from typing import Any, Literal, Self, overload
+from contextvars import ContextVar
+from typing import Any, Literal, Protocol, Self, overload
 from weakref import WeakSet
 
 from .context import Context, default_context
+
+
+class _RetryComputation(BaseException):
+    pass
+
+
+def _contains_retry(exc: BaseException):
+    return isinstance(exc, _RetryComputation) or (isinstance(exc, BaseExceptionGroup) and exc.subgroup(_RetryComputation) is not None)
 
 
 def _equal(a, b):
@@ -86,6 +95,18 @@ class BaseComputation[T]:
     * * *
     Consider `"ignore"` only when extending this library and manually managing dependencies. Use with caution.
     """
+
+
+class ReadObserver(Protocol):
+    active: bool
+    version: int
+
+    def on_read(self, computation: "BaseDerived") -> None: ...
+
+    def on_load_error(self) -> None: ...
+
+
+read_observer = ContextVar[ReadObserver | None]("read_observer", default=None)
 
 
 class Signal[T](Subscribable):
@@ -252,6 +273,15 @@ class BaseDerived[T](Subscribable, BaseComputation[T]):
         super().__init__(context=context)
         self.dirty = True
 
+    def _validate_read(self):
+        if (observer := read_observer.get()) is not None:
+            try:
+                observer.on_read(self)
+            except BaseException as exc:
+                if _contains_retry(exc):
+                    self.dirty = True
+                raise
+
     def _sync_dirty_deps(self) -> Any:
         current_computations = self.context.leaf.current_computations
         for dep in self.dependencies:
@@ -269,11 +299,17 @@ class Derived[T](BaseDerived[T]):
         self._value = self.UNSET
 
     def recompute(self):
+        observer = read_observer.get()
+        version = observer.version if observer is not None else 0
         with self._enter():
+            retry = False
             try:
                 value = self.fn()
+            except BaseException as exc:
+                retry = _contains_retry(exc)
+                raise
             finally:
-                self.dirty = False
+                self.dirty = retry or (observer is not None and observer.version != version)
             if self._check_equality and _equal(value, self._value):
                 return
             if self._value is self.UNSET:
@@ -289,6 +325,7 @@ class Derived[T](BaseDerived[T]):
         if self.dirty:
             self.recompute()
 
+        self._validate_read()
         return self._value
 
     def trigger(self):

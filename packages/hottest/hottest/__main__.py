@@ -1,62 +1,69 @@
 import sys
-from collections.abc import Callable
-from inspect import getsourcefile
 from pathlib import Path
-from typing import Any, override
+from typing import override
 
-from termcolor import colored
-
-from . import find_fixtures, find_test_functions, find_test_root, run_test
-from ._vendored_reactivity import derived
-from ._vendored_reactivity.hmr.core import HMR_CONTEXT, ReactiveModule, SyncReloader
-from ._vendored_reactivity.hmr.hooks import pre_reload
-
-rootdir = find_test_root(Path.cwd())
-
-if str(rootdir) not in sys.path:
-    sys.path.insert(0, str(rootdir))
+from . import find_fixtures, find_test_root, run_test
+from ._vendored_reactivity.hmr.core import ReactiveModule, SyncReloader
+from ._vendored_reactivity.hmr.hooks import call_post_reload_hooks, call_pre_reload_hooks
+from .collect import _find_test_targets
+from .runner import TestRunner
 
 
-def _collect_tests():
-    fixtures = find_fixtures(rootdir)
+def _collect_tests(rootdir: Path):
+    runner = TestRunner()
+    try:
+        fixtures = find_fixtures(rootdir)
 
-    tests: list[Callable[[], Any]] = []
+        for module, name, method_name in _find_test_targets(rootdir):
 
-    for func in find_test_functions(rootdir):
-
-        @tests.append
-        @derived(check_equality=False, context=HMR_CONTEXT)
-        def _(func=func):
-            file = getsourcefile(func)
-            assert file is not None
-            module = ReactiveModule.instances[Path(file).resolve()]
-            assert isinstance(module, ReactiveModule)
-            func = getattr(module, func.__name__)
-
-            print(colored(f"{func.__module__}.", attrs=["dark"]) + str(func.__qualname__), end=" ", flush=True)
-            try:
+            def _(module=module, name=name, method_name=method_name):
+                assert isinstance(module, ReactiveModule)
+                func = getattr(module, name)
+                if method_name is not None:
+                    func = getattr(func(), method_name)
                 run_test(func, fixtures)
-            except Exception:
-                print(colored("FAIL", "red"))
-            else:
-                print(colored("PASS", "green"))
 
-    return tests
+            test_name = name if method_name is None else f"{name}.{method_name}"
+            runner.add(f"{module.__name__}.{test_name}", _)
+    except BaseException:
+        runner.dispose()
+        raise
+
+    return runner
 
 
 class Reloader(SyncReloader):
     def __init__(self):
+        rootdir = find_test_root(Path.cwd())
+        if str(rootdir) not in sys.path:
+            sys.path.insert(0, str(rootdir))
         super().__init__("")
-        self.tests = _collect_tests()
+        self.runner = _collect_tests(rootdir)
 
     @override
     def run_entry_file(self):
-        @pre_reload
-        def clear_terminal():
-            print("\033c", end="", flush=True)
+        self.runner.run_pending()
 
-        for test in self.tests:
-            test()
+    @override
+    def on_changes(self, files: set[Path]):
+        print("\033c", end="", flush=True)
+        self._reload_files(files)
+        self.run_entry_file()
+        call_post_reload_hooks()
+        self.runner.report_pending()
+
+    @override
+    def keep_watching_until_interrupt(self):
+        try:
+            call_pre_reload_hooks()
+            self.run_entry_file()
+            call_post_reload_hooks()
+            self.runner.report_pending()
+            self.start_watching()
+        except* KeyboardInterrupt:
+            pass
+        finally:
+            self.runner.dispose()
 
 
 def main():

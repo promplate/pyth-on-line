@@ -15,28 +15,29 @@ def find_test_root(dir_path: Path):
     return dir_path
 
 
+def _find_test_targets(root_dir: Path):
+    for file in *root_dir.rglob("test_*.py"), *root_dir.rglob("*_test.py"):
+        module_name = file.relative_to(root_dir).with_suffix("").as_posix().replace("/", ".")
+        module = import_module(module_name)
+
+        for name, obj in module.__dict__.items():
+            if callable(obj) and name.startswith("test"):
+                yield module, name, None
+            elif isclass(obj) and name.startswith("Test"):
+                for method_name in dir(obj):
+                    if method_name.startswith("test") and callable(getattr(obj, method_name)):
+                        yield module, name, method_name
+
+
 def find_test_functions(root_dir: Path):
     """Find all test functions in test files, mimicking pytest's discovery logic."""
     test_functions: list[Callable[..., Any]] = []
 
-    for file in *root_dir.rglob("test_*.py"), *root_dir.rglob("*_test.py"):
-        # Compute module name from relative path
-        module_name = file.relative_to(root_dir).with_suffix("").as_posix().replace("/", ".")
-
-        # Execute the test file and get its globals namespace
-        ns = import_module(module_name).__dict__
-
-        # Traverse the namespace dict produced by run_path
-        for name, obj in ns.items():
-            if callable(obj) and name.startswith("test"):
-                test_functions.append(obj)
-            elif isclass(obj) and name.startswith("Test"):
-                # For test classes, traverse their methods
-                for method_name in dir(obj):
-                    if method_name.startswith("test"):
-                        method = getattr(obj, method_name)
-                        if callable(method):
-                            # Create a callable that instantiates the class and calls the method
-                            test_functions.append(partial(lambda cls, m: m(cls()), obj, method))
+    for module, name, method_name in _find_test_targets(root_dir):
+        obj = getattr(module, name)
+        if method_name is None:
+            test_functions.append(obj)
+        else:
+            test_functions.append(partial(lambda cls, m: m(cls()), obj, getattr(obj, method_name)))
 
     return test_functions
