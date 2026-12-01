@@ -58,8 +58,9 @@ def test_hottest_resumes_loaders_interrupted_by_nested_reload_abort(tmp_path: Pa
     entry = "driver" if lazy_pull else "trigger"
     files = {
         f"{entry}.py": "completed = 0\n",
-        "left.py": f"from {entry} import completed\nvalue = 0\n",
-        "right.py": f"from {entry} import completed\nvalue = 0\n",
+        "seed.py": "enabled = False\n",
+        "left.py": "import seed\nif seed.enabled:\n    from right import value\n    value += 1\nelse:\n    value = 0\n",
+        "right.py": "import seed\nif seed.enabled:\n    from left import value\n    value += 1\nelse:\n    value = 0\n",
         "test_completed.py": f"""
             import {entry} as entry
             import left
@@ -70,15 +71,13 @@ def test_hottest_resumes_loaders_interrupted_by_nested_reload_abort(tmp_path: Pa
                 assert entry.completed == 0
             """,
     }
-    batch = "with HMR_CONTEXT.batch(): pass"
+    # The cycle starts from a notification created inside this batch. Its loaders
+    # have no dependency on the active entry, so its unfinished body cannot block it.
+    batch = "with HMR_CONTEXT.batch(): seed.enabled = True"
     if catch_cycle:
-        batch = f"try:\n    {batch}\nexcept RuntimeError:\n    pass"
-    trigger_source = f"from hottest._vendored_reactivity.hmr.core import HMR_CONTEXT\n{batch}\ncompleted = 2\n"
-    changed: dict[str, str | None] = {
-        "trigger.py": trigger_source,
-        "left.py": "from right import value\nvalue += 1\n",
-        "right.py": "from left import value\nvalue += 1\n",
-    }
+        batch = f"try:\n    {batch}\nexcept RuntimeError:\n    print('CAUGHT nested cycle')"
+    trigger_source = f"import seed\nfrom hottest._vendored_reactivity.hmr.core import HMR_CONTEXT\n{batch}\ncompleted = 2\n"
+    changed: dict[str, str | None] = {"trigger.py": trigger_source}
     if lazy_pull:
         # Driver's new import first loads trigger during reload. Its loader has no
         # queued turn, so saving pending callbacks alone cannot resume this chain.
@@ -95,6 +94,7 @@ def test_hottest_resumes_loaders_interrupted_by_nested_reload_abort(tmp_path: Pa
     assert "BODY completed 0" in initial
     assert "test_completed.test_completed PASS" in initial
     assert failed.count("RELOAD ERROR ReloadCycleError") == 1
+    assert ("CAUGHT nested cycle" in failed) is catch_cycle
     assert "BODY completed" not in failed
     # Only the cyclic files change again. The interrupted loaders must be retained
     # so their unfinished assignments resume and invalidate the old cached PASS.

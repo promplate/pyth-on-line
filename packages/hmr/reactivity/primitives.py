@@ -236,7 +236,7 @@ class Batch:
         if parent is not None:
             parent.schedule(self.callbacks)
             self.callbacks.clear()
-            parent.flush()
+            parent.flush_nested(self)
             return
 
         triggered = set()
@@ -248,6 +248,9 @@ class Batch:
                     continue  # skip if re-added during callback
                 computation.trigger()
                 triggered.add(computation)
+
+    def flush_nested(self, batch: "Batch"):  # noqa: ARG002
+        self.flush()
 
     def __enter__(self):
         self.context.batches.append(self)

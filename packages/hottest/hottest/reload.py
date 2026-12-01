@@ -23,17 +23,21 @@ class ReloadBatch(Batch):
         self.deferred = deferred
         self.resumed = set(deferred)
         self.cycle_error: ReloadCycleError | None = None
+        self.nested_callbacks: dict[Batch, set[BaseComputation]] = {}
 
     @override
     def schedule(self, callbacks: Iterable[BaseComputation]):
+        nested = self.context.batches[self.context.batches.index(self) + 1 :]
         for computation in callbacks:
             if isinstance(computation, Derived):
                 # An import can pull another changed module before its queued turn.
                 # Mark it dirty now, then avoid invalidating it a second time later.
                 computation.dirty = True
             self.callbacks.add(computation)
+            for batch in nested:
+                self.nested_callbacks.setdefault(batch, set()).add(computation)
 
-    def has_pending_upstream(self, computation: BaseComputation, active: set[BaseComputation]):
+    def has_upstream(self, computation: BaseComputation, pending: set[BaseComputation]):
         seen: set[object] = {computation}
         dependencies = list(computation.dependencies)
         while dependencies:
@@ -41,7 +45,7 @@ class ReloadBatch(Batch):
             if dependency in seen:
                 continue
             seen.add(dependency)
-            if dependency in self.callbacks and dependency not in active:
+            if dependency in pending:
                 return True
             if isinstance(dependency, BaseComputation):
                 dependencies.extend(dependency.dependencies)
@@ -49,11 +53,31 @@ class ReloadBatch(Batch):
 
     @override
     def flush(self):
+        self._flush(self.callbacks)
+
+    @override
+    def flush_nested(self, batch: Batch):
+        try:
+            # An explicit inner batch flushes its notifications, not older work
+            # waiting for a module that is still executing to finish.
+            self._flush(self.nested_callbacks.setdefault(batch, set()))
+        finally:
+            self.nested_callbacks.pop(batch, None)
+
+    def _flush(self, callbacks: set[BaseComputation]):
         triggered = set()
-        while self.cycle_error is None and (candidates := self.callbacks - (active := set(self.context.leaf.current_computations))):
+        while self.cycle_error is None and (candidates := (self.callbacks & callbacks) - (active := set(self.context.leaf.current_computations))):
+            if active:
+                # Module bodies wait for their providers to finish. Application
+                # memos and effects still propagate values published in the batch.
+                loaders = set(get_module_loaders().values())
+                candidates = {item for item in candidates if item not in loaders or not self.has_upstream(item, active)}
+                if not candidates:
+                    break
             # Follow the whole dependency chain, including Name -> module loader.
             # A short import path must not outrun a longer path into the same module.
-            computation = next((item for item in candidates if not self.has_pending_upstream(item, active)), next(iter(candidates)))
+            pending = self.callbacks - active
+            computation = next((item for item in candidates if not self.has_upstream(item, pending)), next(iter(candidates)))
             self.callbacks.remove(computation)
             if computation in self.resumed and not computation.dependencies:
                 continue  # A reload's dispose hook may have removed deferred work.

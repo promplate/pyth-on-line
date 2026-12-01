@@ -105,6 +105,12 @@ class ReactiveModule(ModuleType):
             return self.__hooks.append
         raise AttributeError("register_dispose_callback")
 
+    def __dispose_hooks(self):
+        for dispose in self.__hooks:
+            with suppress(Exception):
+                dispose()
+        self.__hooks.clear()
+
     @derived_method(context=HMR_CONTEXT)
     def __load(self):
         try:
@@ -115,14 +121,16 @@ class ReactiveModule(ModuleType):
         except SyntaxError as e:
             sys.excepthook(type(e), e, e.__traceback__)
         else:
-            for dispose in self.__hooks:
-                with suppress(Exception):
-                    dispose()
-            self.__hooks.clear()
+            self.__dispose_hooks()
             self.__doc__ = get_docstring(ast)
-            exec(code, self.__namespace, self.__namespace_proxy)  # https://github.com/python/cpython/issues/121306
-            self.__namespace_proxy.update(self.__namespace)
-            self.__namespace_proxy.notify_recovered()
+            try:
+                exec(code, self.__namespace, self.__namespace_proxy)  # https://github.com/python/cpython/issues/121306
+                self.__namespace_proxy.update(self.__namespace)
+                self.__namespace_proxy.notify_recovered()
+            except BaseException:
+                if getattr(self.__spec__, "_initializing", False):
+                    self.__dispose_hooks()
+                raise
         finally:
             load = self.__load
             assert ismethod(load.fn)  # for type narrowing
@@ -163,9 +171,18 @@ class ReactiveModule(ModuleType):
 
 
 class ReactiveModuleLoader(Loader):
+    def __init__(self):
+        self._failed_imports: dict[tuple[str, Path], ReactiveModule] = {}
+
     def create_module(self, spec: ModuleSpec):
         assert spec.origin is not None, "This loader can only load file-backed modules"
         path = Path(spec.origin)
+        if (module := self._failed_imports.get((spec.name, path.resolve()))) is not None:
+            # Preserve the Names and aliases read by successful circular imports.
+            module.load.dirty = True
+            module.__spec__ = spec
+            module.__dict__["__spec__"] = spec
+            return module
         namespace = {"__file__": spec.origin, "__spec__": spec, "__loader__": self, "__name__": spec.name, "__package__": spec.parent, "__cached__": None, "__builtins__": __builtins__}
         if spec.submodule_search_locations is not None:
             namespace["__path__"] = spec.submodule_search_locations[:] = [str(path.parent)]
@@ -173,7 +190,23 @@ class ReactiveModuleLoader(Loader):
 
     def exec_module(self, module: ModuleType):
         assert isinstance(module, ReactiveModule)
-        module.load()
+        load = module.load
+        key = module.__name__, module.file.resolve()
+        try:
+            load()
+        except BaseException:
+            if getattr(module.__spec__, "_initializing", False):
+                # Importlib discards a failed first import. Its readers must retry
+                # normal import when any input changes, including nested failures.
+                for dependency in load.dependencies:
+                    dependency.track()
+                load.dispose()
+                # Name dependencies are weak; retain the failed instance until
+                # normal import succeeds, including across garbage collection.
+                self._failed_imports[key] = module
+            raise
+        else:
+            self._failed_imports.pop(key, None)
 
 
 _loader = ReactiveModuleLoader()  # This is a singleton loader instance used by the finder
@@ -254,7 +287,13 @@ def patch_meta_path(includes: Iterable[str] = (".",), excludes: Iterable[str] = 
 
 
 def get_path_module_map():
-    return {**ReactiveModule.instances}
+    # Detached first-import failures must retry through importlib, not execute
+    # eagerly before their importer can restore their sys.modules entry.
+    return {
+        path: module
+        for path, module in ReactiveModule.instances.items()
+        if _loader._failed_imports.get((module.__name__, path)) is not module or sys.modules.get(module.__name__) is module  # noqa: SLF001
+    }
 
 
 def get_module_loaders():
