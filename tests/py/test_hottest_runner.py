@@ -354,9 +354,16 @@ def test_cli_edited_tests_check_their_current_source_dependencies(tmp_path, befo
     assert [outcome + cached for outcome, cached in rows] == expected
 
 
-def test_cli_retries_a_lazy_load_error_after_equal_source_repair(tmp_path):
+@mark.parametrize(
+    ("body", "outcomes", "error"),
+    [
+        ("assert config.value == 1", ["FAIL", "PASS"], "ValueError: bad config"),
+        ("raises(ValueError, getattr, config, 'value')", ["PASS", "FAIL"], "DID NOT RAISE"),
+    ],
+)
+def test_cli_retries_a_lazy_load_error_after_equal_source_repair(tmp_path, body, outcomes, error):
     (tmp_path / "config.py").write_text("value = 1\n", encoding="utf-8")
-    (tmp_path / "test_example.py").write_text("import config\ndef test_value(): assert True\n", encoding="utf-8")
+    (tmp_path / "test_example.py").write_text("import config\nfrom pytest import raises\ndef test_value(): assert True\n", encoding="utf-8")
     result = run_cli(
         dedent("""\
         from pathlib import Path
@@ -370,20 +377,20 @@ def test_cli_retries_a_lazy_load_error_after_equal_source_repair(tmp_path):
             config.write_text("raise ValueError('bad config')\\nvalue = 1\\n")
             yield {(Change.modified, str(config.resolve()))}
             test = Path("test_example.py")
-            test.write_text(test.read_text().replace("assert True", "assert config.value == 1"))
+            test.write_text(test.read_text().replace("assert True", BODY))
             yield {(Change.modified, str(test.resolve()))}
             config.write_text(source)
             yield {(Change.modified, str(config.resolve()))}
 
         watchfiles.watch = watch
         main()
-        """),
+        """).replace("BODY", repr(body)),
         tmp_path,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     rows = findall(r"^test_example\.test_value (PASS|FAIL) \S+( \(cached\))?$", result.stdout, MULTILINE)
-    assert [outcome + cached for outcome, cached in rows] == ["PASS", "PASS (cached)", "FAIL", "PASS"]
-    assert "ValueError: bad config" in result.stdout
+    assert [outcome + cached for outcome, cached in rows] == ["PASS", "PASS (cached)", *outcomes]
+    assert error in result.stdout
 
 
 def test_cli_expected_derived_errors_do_not_validate_restored_dependencies(tmp_path):
@@ -441,7 +448,8 @@ def test_cli_expected_derived_errors_do_not_validate_restored_dependencies(tmp_p
     assert [outcome + cached for outcome, cached in rows] == ["PASS", "PASS"]
 
 
-def test_grouped_source_retry_keeps_the_result_and_pending_attempt(runner, capsys):
+@mark.parametrize(("extra_errors", "message", "cached"), [([], "original failure", True), ([ValueError("genuine failure")], "genuine failure", False)])
+def test_grouped_source_retry_keeps_the_result_and_pending_attempt(runner, capsys, extra_errors, message, cached):
     version = HMR_CONTEXT.signal(0)
     ready = False
 
@@ -449,14 +457,16 @@ def test_grouped_source_retry_keeps_the_result_and_pending_attempt(runner, capsy
         if version.get() == 0:
             fail("original failure")
         if not ready:
-            raise BaseExceptionGroup("source", [ModuleNotReady()])
+            raise BaseExceptionGroup("source", [ModuleNotReady(), *extra_errors])
 
     runner.add("grouped", attempt)
     runner.run_pending()
     capsys.readouterr()
     version.set(1)
     runner.run_pending()
-    assert search(r"^grouped FAIL .*\(cached\)$", capsys.readouterr().out, MULTILINE)
+    report = capsys.readouterr().out
+    assert message in report
+    assert bool(search(r"^grouped FAIL .*\(cached\)$", report, MULTILINE)) == cached
     ready = True
     runner.run_pending()
     assert [result.outcome for result in runner.results.values()] == ["PASS"]

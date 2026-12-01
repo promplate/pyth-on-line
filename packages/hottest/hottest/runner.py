@@ -93,13 +93,15 @@ class TestRunner:
                             if retry is not None:
                                 raise errors from None
                             raise
+                        if retry is not None:
+                            self.pending.add(test)
                         exc = errors
-                    if test.retry_source:
-                        self.pending.add(test)
                     outcome = "SKIP" if isinstance(exc, skip.Exception) else "XFAIL" if isinstance(exc, xfail.Exception) else "FAIL"
                     result = TestResult(outcome, perf_counter() - start, TracebackException.from_exception(exc))
                 else:
                     result = TestResult("PASS", perf_counter() - start)
+                if test.retry_source or test.blocked:
+                    self.pending.add(test)
                 self.results[test] = result
                 completed.add(test)
         finally:
