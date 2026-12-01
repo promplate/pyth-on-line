@@ -1,12 +1,11 @@
 import sys
-from functools import partial
-from inspect import getsourcefile
 from pathlib import Path
 from typing import override
 
-from . import find_fixtures, find_test_functions, find_test_root, run_test
+from . import find_fixtures, find_test_root, run_test
 from ._vendored_reactivity.hmr.core import ReactiveModule, SyncReloader
 from ._vendored_reactivity.hmr.hooks import call_post_reload_hooks, call_pre_reload_hooks
+from .collect import _find_test_targets
 from .runner import TestRunner
 
 
@@ -14,20 +13,17 @@ def _collect_tests(rootdir: Path):
     fixtures = find_fixtures(rootdir)
     runner = TestRunner()
 
-    for collected in find_test_functions(rootdir):
-        cls, func = collected.args if isinstance(collected, partial) else (None, collected)
+    for module, name, method_name in _find_test_targets(rootdir):
 
-        def _(func=func, cls=cls):
-            file = getsourcefile(func if cls is None else cls)
-            assert file is not None
-            module = ReactiveModule.instances[Path(file).resolve()]
+        def _(module=module, name=name, method_name=method_name):
             assert isinstance(module, ReactiveModule)
-            target = module if cls is None else getattr(module, cls.__name__)()
-            run_test(getattr(target, func.__name__), fixtures)
+            func = getattr(module, name)
+            if method_name is not None:
+                func = getattr(func(), method_name)
+            run_test(func, fixtures)
 
-        owner = func if cls is None else cls
-        name = func.__qualname__ if cls is None else f"{cls.__qualname__}.{func.__name__}"
-        runner.add(f"{owner.__module__}.{name}", _)
+        test_name = name if method_name is None else f"{name}.{method_name}"
+        runner.add(f"{module.__name__}.{test_name}", _)
 
     return runner
 

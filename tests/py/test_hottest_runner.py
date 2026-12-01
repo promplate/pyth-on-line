@@ -1,13 +1,13 @@
 from json import loads
 from os import environ, pathsep
 from pathlib import Path
-from re import MULTILINE, search
+from re import MULTILINE, findall, search
 from subprocess import run
 from sys import executable
 from textwrap import dedent
 
 from hottest import run_test
-from hottest._vendored_reactivity.hmr.core import HMR_CONTEXT
+from hottest._vendored_reactivity.hmr.core import HMR_CONTEXT, ModuleNotReady
 from hottest.runner import TestRunner as Runner
 from pytest import exit, fail, fixture, mark, raises, skip, xfail
 
@@ -195,12 +195,19 @@ def test_cli_file_change_runs_the_updated_function_between_reload_hooks(tmp_path
     (tmp_path / "test_example.py").write_text(
         dedent("""\
         from builtins import events
+        from functools import partial
         events.append("source")
         def test_value():
             events.append("test-old")
+        def exercise(label):
+            events.append(f"{label}-old")
+        test_bound = partial(exercise, "partial")
+        def verify(self):
+            events.append("method-old")
         class TestCases:
-            def test_method(self):
-                events.append("method-old")
+            test_method = verify
+            def verify(self):
+                events.append("wrong-method")
         """),
         encoding="utf-8",
     )
@@ -230,7 +237,7 @@ def test_cli_file_change_runs_the_updated_function_between_reload_hooks(tmp_path
         """)
     result = run_cli(script, tmp_path)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert loads(result.stdout.splitlines()[-1]) == ["pre", "source", "test-new", "method-new", "post"]
+    assert loads(result.stdout.splitlines()[-1]) == ["pre", "source", "test-new", "partial-new", "method-new", "post"]
 
 
 @mark.parametrize("changed_module", ["test_example", "dependency"])
@@ -290,3 +297,67 @@ def test_cli_failed_reload_preserves_a_queued_result_until_repair(tmp_path, chan
     assert loads(result.stdout.splitlines()[-1]) == [0, 1]
     assert search(r"^test_example\.test_value FAIL .*\(cached\)$", result.stdout, MULTILINE)
     assert "test_example.test_value PASS" in result.stdout
+
+
+@mark.parametrize(
+    ("before", "after", "expected"),
+    [
+        ("assert False", "from bridge import answer; assert answer == 1", ["FAIL", "FAIL (cached)", "FAIL (cached)", "PASS"]),
+        ("from config import value; assert value == 1", "assert False", ["PASS", "PASS (cached)", "FAIL", "FAIL (cached)"]),
+    ],
+)
+def test_cli_edited_tests_check_their_current_source_dependencies(tmp_path, before, after, expected):
+    (tmp_path / "config.py").write_text("value = 1\n", encoding="utf-8")
+    (tmp_path / "bridge.py").write_text("from config import value\nanswer = value\n", encoding="utf-8")
+    (tmp_path / "test_example.py").write_text(f"import bridge\ndef test_value(): {before}\n", encoding="utf-8")
+    result = run_cli(
+        dedent("""\
+        from pathlib import Path
+        import watchfiles
+        from watchfiles import Change
+        from hottest.__main__ import main
+
+        def watch(*args, **kwargs):
+            config = Path("config.py")
+            source = config.read_text()
+            config.write_text("value =")
+            bridge = Path("bridge.py")
+            bridge.write_text(bridge.read_text() + "# changed")
+            yield {(Change.modified, str(file.resolve())) for file in (config, bridge)}
+            test = Path("test_example.py")
+            test.write_text(test.read_text().replace(BEFORE, AFTER))
+            yield {(Change.modified, str(test.resolve()))}
+            config.write_text(source)
+            yield {(Change.modified, str(config.resolve()))}
+
+        watchfiles.watch = watch
+        main()
+        """)
+        .replace("BEFORE", repr(before))
+        .replace("AFTER", repr(after)),
+        tmp_path,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    rows = findall(r"^test_example\.test_value (PASS|FAIL) \S+( \(cached\))?$", result.stdout, MULTILINE)
+    assert [outcome + cached for outcome, cached in rows] == expected
+
+
+def test_grouped_source_retry_keeps_the_result_and_pending_attempt(runner, capsys):
+    version = HMR_CONTEXT.signal(0)
+    ready = False
+
+    def attempt():
+        if version.get() == 0:
+            fail("original failure")
+        if not ready:
+            raise BaseExceptionGroup("source", [ModuleNotReady()])
+
+    runner.add("grouped", attempt)
+    runner.run_pending()
+    capsys.readouterr()
+    version.set(1)
+    runner.run_pending()
+    assert search(r"^grouped FAIL .*\(cached\)$", capsys.readouterr().out, MULTILINE)
+    ready = True
+    runner.run_pending()
+    assert [result.outcome for result in runner.results.values()] == ["PASS"]

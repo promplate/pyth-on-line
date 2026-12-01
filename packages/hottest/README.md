@@ -8,6 +8,6 @@ Reactive notifications queue tests. After the existing HMR file update, queued t
 
 The report retains each test's last completed result and full failure traceback. Results reused from an earlier round are marked `cached`; they describe that earlier execution, including when a source update fails.
 
-Tests whose recorded dependencies include a failed module keep their queued state and cached result until that module loads successfully. Unrelated tests continue to run.
+During a test, reading a binding from a failed module keeps the test queued and preserves its cached result. Editing the test can add or remove dependencies normally; unrelated tests continue to run.
 
 The round keeps the order `pre_reload → source update → tests → post_reload`. Tests invalidated by post-reload hooks remain queued for the next file event, and the report shows the pending count.

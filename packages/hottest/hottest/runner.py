@@ -8,7 +8,7 @@ from typing import Literal, override
 from pytest import exit, fail, skip, xfail
 from termcolor import colored
 
-from ._vendored_reactivity.hmr.core import HMR_CONTEXT, has_failed_load
+from ._vendored_reactivity.hmr.core import HMR_CONTEXT, ModuleNotReady, require_valid_sources
 from ._vendored_reactivity.primitives import Effect
 
 
@@ -31,7 +31,11 @@ class TestTask(Effect[None]):
 
     def execute(self):
         # Let Context.enter restore dependencies before classifying failures.
-        return super().trigger()
+        token = require_valid_sources.set(True)
+        try:
+            return super().trigger()
+        finally:
+            require_valid_sources.reset(token)
 
 
 class TestRunner:
@@ -55,17 +59,28 @@ class TestRunner:
         self.running = True
         try:
             for test in self.tests:
-                if test not in self.pending or has_failed_load(test):
+                if test not in self.pending:
                     continue
                 self.pending.remove(test)
                 start = perf_counter()
                 try:
                     test.execute()
+                except ModuleNotReady:
+                    self.pending.add(test)
+                    continue
                 except exit.Exception:
                     raise
                 except (Exception, fail.Exception, skip.Exception, BaseExceptionGroup) as exc:
-                    if isinstance(exc, BaseExceptionGroup) and (exc.subgroup(exit.Exception) or exc.split((Exception, fail.Exception, skip.Exception))[1]):
-                        raise
+                    if isinstance(exc, BaseExceptionGroup):
+                        retry, errors = exc.split(ModuleNotReady)
+                        if errors is None:
+                            self.pending.add(test)
+                            continue
+                        if errors.subgroup(exit.Exception) or errors.split((Exception, fail.Exception, skip.Exception))[1]:
+                            if retry is not None:
+                                raise errors from None
+                            raise
+                        exc = errors
                     outcome = "SKIP" if isinstance(exc, skip.Exception) else "XFAIL" if isinstance(exc, xfail.Exception) else "FAIL"
                     result = TestResult(outcome, perf_counter() - start, TracebackException.from_exception(exc))
                 else:

@@ -3,6 +3,7 @@ import sys
 from ast import get_docstring, parse
 from collections.abc import Callable, Iterable, MutableMapping, Sequence
 from contextlib import suppress
+from contextvars import ContextVar
 from functools import cached_property
 from importlib.abc import Loader, MetaPathFinder
 from importlib.machinery import ModuleSpec
@@ -33,7 +34,10 @@ def is_called_internally(*, extra_depth=0) -> bool:
 class Name(Signal, BaseDerived):
     def get(self, track=True):
         self._sync_dirty_deps()
-        return super().get(track)
+        value = super().get(track)
+        if require_valid_sources.get() and has_failed_load(self) and not any(computation in _failed_loads for computation in self.context.leaf.current_computations):
+            raise ModuleNotReady
+        return value
 
 
 class NamespaceProxy(Proxy):
@@ -147,6 +151,11 @@ class ReactiveModule(ModuleType):
 
 
 _failed_loads: WeakSet[Derived] = WeakSet()
+require_valid_sources = ContextVar("require_valid_sources", default=False)
+
+
+class ModuleNotReady(BaseException):
+    pass
 
 
 def has_failed_load(computation: BaseComputation):
