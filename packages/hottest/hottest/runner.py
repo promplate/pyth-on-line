@@ -78,8 +78,7 @@ class TestRunner:
                 completed.add(test)
         finally:
             self.running = False
-
-        self.render(completed)
+            self.render(completed)
 
     def render(self, completed: set[TestTask]):
         print("\nLast completed test results:")

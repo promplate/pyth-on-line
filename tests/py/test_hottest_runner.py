@@ -118,7 +118,7 @@ def test_pytest_outcomes_are_recorded_and_replaced_after_recovery(runner, action
     assert [result.outcome for result in runner.results.values()] == ["PASS"]
 
 
-def test_pytest_exit_propagates_even_from_an_xfail_marked_test(runner):
+def test_pytest_exit_propagates_even_from_an_xfail_marked_test(runner, capsys):
     value = HMR_CONTEXT.signal(0)
 
     @pytest.mark.xfail
@@ -126,9 +126,13 @@ def test_pytest_exit_propagates_even_from_an_xfail_marked_test(runner):
         value.get()
         pytest.exit("stop watching")
 
+    runner.add("earlier", lambda: pytest.fail("already failed"))
     runner.add("stop", lambda: run_test(stop, {}))
     with pytest.raises(pytest.exit.Exception, match="stop watching"):
         runner.run_pending()
+    report = capsys.readouterr().out
+    assert "earlier FAIL" in report
+    assert "already failed" in report
 
 
 def test_cli_file_change_runs_the_updated_function_between_reload_hooks(tmp_path):
