@@ -5,7 +5,7 @@ from time import perf_counter
 from traceback import TracebackException
 from typing import Literal, override
 
-import pytest
+from pytest import exit, fail, skip, xfail
 from termcolor import colored
 
 from ._vendored_reactivity.hmr.core import HMR_CONTEXT
@@ -30,8 +30,7 @@ class TestTask(Effect[None]):
         self.enqueue(self)
 
     def execute(self):
-        # Let exceptions leave the tracked computation before classifying them,
-        # so Context.enter can restore dependencies after an early failure.
+        # Let Context.enter restore dependencies before classifying failures.
         return super().trigger()
 
 
@@ -48,9 +47,6 @@ class TestRunner:
         self.pending.add(task)
 
     def enqueue(self, task: TestTask):
-        # Fixture setup, the test body, and teardown can all write reactive state.
-        # These writes must still update application effects, but must not start
-        # another test attempt. File events are handled between test rounds.
         if not self.running:
             self.pending.add(task)
 
@@ -58,8 +54,6 @@ class TestRunner:
         completed: set[TestTask] = set()
         self.running = True
         try:
-            # Preserve collection order even though reactive notifications arrive
-            # through unordered subscriber sets.
             for test in self.tests:
                 if test not in self.pending:
                     continue
@@ -67,10 +61,10 @@ class TestRunner:
                 start = perf_counter()
                 try:
                     test.execute()
-                except pytest.exit.Exception:
+                except exit.Exception:
                     raise
-                except (Exception, pytest.fail.Exception, pytest.skip.Exception) as exc:
-                    outcome = "SKIP" if isinstance(exc, pytest.skip.Exception) else "XFAIL" if isinstance(exc, pytest.xfail.Exception) else "FAIL"
+                except (Exception, fail.Exception, skip.Exception) as exc:
+                    outcome = "SKIP" if isinstance(exc, skip.Exception) else "XFAIL" if isinstance(exc, xfail.Exception) else "FAIL"
                     result = TestResult(outcome, perf_counter() - start, TracebackException.from_exception(exc))
                 else:
                     result = TestResult("PASS", perf_counter() - start)

@@ -1,19 +1,18 @@
-import json
-import os
-import re
-import subprocess
-import sys
-from contextlib import contextmanager
+from json import loads
+from os import environ, pathsep
 from pathlib import Path
+from re import MULTILINE, search
+from subprocess import run
+from sys import executable
 from textwrap import dedent
 
-import pytest
 from hottest import run_test
 from hottest._vendored_reactivity.hmr.core import HMR_CONTEXT
 from hottest.runner import TestRunner as Runner
+from pytest import exit, fail, fixture, mark, raises, skip, xfail
 
 
-@pytest.fixture
+@fixture
 def runner(monkeypatch):
     monkeypatch.setenv("NO_COLOR", "1")
     instance = Runner()
@@ -45,18 +44,20 @@ def test_fixture_body_and_teardown_writes_update_app_effects_without_rerunning_t
     value = HMR_CONTEXT.signal(0)
     attempts, observed = [], []
 
-    @contextmanager
-    def fixture():
-        value.set(1)
-        yield value
-        value.set(3)
+    class Fixture:
+        def __enter__(self):
+            value.set(1)
+            return value
+
+        def __exit__(self, *_):
+            value.set(3)
 
     def mutate(signal):
         attempts.append(("mutate", signal.get()))
         signal.set(2)
 
     runner.add("observe", lambda: attempts.append(("observe", value.get())))
-    runner.add("mutate", lambda: run_test(mutate, {"signal": fixture}))
+    runner.add("mutate", lambda: run_test(mutate, {"signal": Fixture}))
     with HMR_CONTEXT.effect(lambda: observed.append(value.get())):
         runner.run_pending()
         runner.run_pending()
@@ -98,11 +99,11 @@ def test_unaffected_failure_keeps_its_result_and_assertion_traceback(runner, cap
     runner.run_pending()
     report = capsys.readouterr().out
     assert calls == ["bad", ("good", 0), ("good", 1)]
-    assert re.search(r"^bad FAIL .*\(cached\)$", report, re.MULTILINE)
+    assert search(r"^bad FAIL .*\(cached\)$", report, MULTILINE)
     assert 'assert value.get() == 1, "broken assertion"' in report
 
 
-@pytest.mark.parametrize(("action", "outcome"), [(pytest.fail, "FAIL"), (pytest.skip, "SKIP"), (pytest.xfail, "XFAIL")])
+@mark.parametrize(("action", "outcome"), [(fail, "FAIL"), (skip, "SKIP"), (xfail, "XFAIL")])
 def test_pytest_outcomes_are_recorded_and_replaced_after_recovery(runner, action, outcome):
     version = HMR_CONTEXT.signal(0)
 
@@ -121,14 +122,14 @@ def test_pytest_outcomes_are_recorded_and_replaced_after_recovery(runner, action
 def test_pytest_exit_propagates_even_from_an_xfail_marked_test(runner, capsys):
     value = HMR_CONTEXT.signal(0)
 
-    @pytest.mark.xfail
+    @mark.xfail
     def stop():
         value.get()
-        pytest.exit("stop watching")
+        exit("stop watching")
 
-    runner.add("earlier", lambda: pytest.fail("already failed"))
+    runner.add("earlier", lambda: fail("already failed"))
     runner.add("stop", lambda: run_test(stop, {}))
-    with pytest.raises(pytest.exit.Exception, match="stop watching"):
+    with raises(exit.Exception, match="stop watching"):
         runner.run_pending()
     report = capsys.readouterr().out
     assert "earlier FAIL" in report
@@ -138,37 +139,38 @@ def test_pytest_exit_propagates_even_from_an_xfail_marked_test(runner, capsys):
 def test_cli_file_change_runs_the_updated_function_between_reload_hooks(tmp_path):
     (tmp_path / "test_example.py").write_text(
         dedent("""\
-        import builtins
-        builtins.events.append("source")
+        from builtins import events
+        events.append("source")
         def test_value():
-            builtins.events.append("test-old")
+            events.append("test-old")
         """),
         encoding="utf-8",
     )
     script = dedent("""\
         import builtins
-        import json
-        import runpy
+        from json import dumps
         from pathlib import Path
+        from runpy import run_module
         import watchfiles
+        from watchfiles import Change
         from hottest._vendored_reactivity.hmr.hooks import pre_reload, post_reload
 
-        builtins.events = []
-        pre_reload(lambda: builtins.events.append("pre"))
-        post_reload(lambda: builtins.events.append("post"))
+        builtins.events = events = []
+        pre_reload(lambda: events.append("pre"))
+        post_reload(lambda: events.append("post"))
 
         def watch(*args, **kwargs):
-            builtins.events.clear()
+            events.clear()
             file = Path("test_example.py")
             file.write_text(file.read_text().replace("test-old", "test-new"))
-            yield {(watchfiles.Change.modified, str(file.resolve()))}
+            yield {(Change.modified, str(file.resolve()))}
 
         watchfiles.watch = watch
-        runpy.run_module("hottest", run_name="__main__")
-        print(json.dumps(builtins.events))
+        run_module("hottest", run_name="__main__")
+        print(dumps(events))
         """)
     packages = Path(__file__).resolve().parents[2] / "packages"
-    env = {**os.environ, "PYTHONPATH": os.pathsep.join(str(packages / name) for name in ("hottest", "hmr")), "NO_COLOR": "1"}
-    result = subprocess.run([sys.executable, "-c", script], cwd=tmp_path, env=env, text=True, capture_output=True, timeout=15)
+    env = {**environ, "PYTHONPATH": pathsep.join(str(packages / name) for name in ("hottest", "hmr")), "NO_COLOR": "1"}
+    result = run([executable, "-c", script], cwd=tmp_path, env=env, text=True, capture_output=True, timeout=15)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert json.loads(result.stdout.splitlines()[-1]) == ["pre", "source", "test-new", "post"]
+    assert loads(result.stdout.splitlines()[-1]) == ["pre", "source", "test-new", "post"]

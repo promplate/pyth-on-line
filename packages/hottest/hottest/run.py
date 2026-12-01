@@ -4,7 +4,7 @@ from contextlib import ExitStack
 from inspect import signature
 from typing import Any
 
-import pytest
+from pytest import Mark, exit
 
 
 def run_test(func: Callable[..., Any], fixtures: dict[str, Callable[[], Any]]):
@@ -21,10 +21,10 @@ def run_test(func: Callable[..., Any], fixtures: dict[str, Callable[[], Any]]):
             ret = func(**kwargs)
             return run(ret) if iscoroutine(ret) else ret
 
-    except pytest.exit.Exception:
+    except exit.Exception:
         raise
     except Exception as e:
-        marks: list[pytest.Mark] = getattr(func, "pytestmark", [])
+        marks: list[Mark] = getattr(func, "pytestmark", [])
         for mark in marks:
             if mark.name == "xfail":
                 expected_exception = mark.kwargs.get("raises", Exception)

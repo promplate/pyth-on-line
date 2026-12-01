@@ -300,7 +300,6 @@ class BaseReloader:
         call_post_reload_hooks()
 
     def _reload_files(self, files: set[Path]):
-        # Keep pre hooks with source reloading so callers can run work before post hooks.
         path2module = get_path_module_map()
 
         call_pre_reload_hooks()
