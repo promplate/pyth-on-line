@@ -177,6 +177,8 @@ class ReactiveModuleLoader(Loader):
     def create_module(self, spec: ModuleSpec):
         assert spec.origin is not None, "This loader can only load file-backed modules"
         path = Path(spec.origin)
+        if spec.submodule_search_locations is not None:
+            spec.submodule_search_locations[:] = [str(path.parent)]
         if (module := self._failed_imports.get((spec.name, path.resolve()))) is not None:
             # Preserve the Names and aliases read by successful circular imports.
             module.load.dirty = True
@@ -185,7 +187,7 @@ class ReactiveModuleLoader(Loader):
             return module
         namespace = {"__file__": spec.origin, "__spec__": spec, "__loader__": self, "__name__": spec.name, "__package__": spec.parent, "__cached__": None, "__builtins__": __builtins__}
         if spec.submodule_search_locations is not None:
-            namespace["__path__"] = spec.submodule_search_locations[:] = [str(path.parent)]
+            namespace["__path__"] = list(spec.submodule_search_locations)
         return ReactiveModule(path, namespace, spec.name)
 
     def exec_module(self, module: ModuleType):

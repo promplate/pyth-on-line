@@ -137,6 +137,30 @@ def test_hottest_disposes_effects_from_failed_first_import(tmp_path: Path):
     assert "test_values.test_value FAIL" in recovered
 
 
+def test_hottest_discovers_submodules_after_failed_package_import(tmp_path: Path):
+    _, failed, recovered, _ = run_hottest(
+        tmp_path,
+        {
+            "consumer.py": "plugins = []\n",
+            "plugins/__init__.py": "raise RuntimeError('package unavailable')\n",
+            "plugins/example.py": "",
+            "test_plugins.py": """
+                import consumer
+
+                def test_plugins():
+                    assert consumer.plugins == ["example"]
+                """,
+        },
+        changes=(
+            {"consumer.py": "import plugins\nfrom pkgutil import iter_modules\nplugins = [item.name for item in iter_modules(plugins.__spec__.submodule_search_locations)]\n"},
+            {"plugins/__init__.py": ""},
+        ),
+        setup="import sys\nsys.excepthook = lambda kind, error, traceback: print('RELOAD ERROR', kind.__name__, error)\n",
+    )
+    assert "RELOAD ERROR RuntimeError package unavailable" in failed
+    assert "test_plugins.test_plugins PASS" in recovered
+
+
 @pytest.mark.parametrize("module_alias", (False, True))
 def test_hottest_recovers_completed_circular_importers_after_first_import_fails(tmp_path: Path, module_alias: bool):
     bridge = "from provider import value\n"
