@@ -31,11 +31,8 @@ class TestTask(Effect[None]):
 
     def execute(self):
         # Let Context.enter restore dependencies before classifying failures.
-        token = require_valid_sources.set(True)
-        try:
+        with require_valid_sources():
             return super().trigger()
-        finally:
-            require_valid_sources.reset(token)
 
 
 class TestRunner:

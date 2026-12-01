@@ -2,7 +2,7 @@ import builtins
 import sys
 from ast import get_docstring, parse
 from collections.abc import Callable, Iterable, MutableMapping, Sequence
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from functools import cached_property
 from importlib.abc import Loader, MetaPathFinder
@@ -35,8 +35,8 @@ class Name(Signal, BaseDerived):
     def get(self, track=True):
         self._sync_dirty_deps()
         value = super().get(track)
-        if require_valid_sources.get() and has_failed_load(self) and not any(computation in _failed_loads for computation in self.context.leaf.current_computations):
-            raise ModuleNotReady
+        if (reject := _reject_failed_read.get()) is not None and has_failed_load(self) and not any(computation in _failed_loads for computation in self.context.leaf.current_computations):
+            reject()
         return value
 
 
@@ -151,11 +151,29 @@ class ReactiveModule(ModuleType):
 
 
 _failed_loads: WeakSet[Derived] = WeakSet()
-require_valid_sources = ContextVar("require_valid_sources", default=False)
+_reject_failed_read = ContextVar[Callable[[], None] | None]("reject_failed_read", default=None)
 
 
 class ModuleNotReady(BaseException):
     pass
+
+
+@contextmanager
+def require_valid_sources():
+    failed_read = False
+
+    def reject():
+        nonlocal failed_read
+        failed_read = True
+        raise ModuleNotReady
+
+    token = _reject_failed_read.set(reject)
+    try:
+        yield
+        if failed_read:
+            raise ModuleNotReady
+    finally:
+        _reject_failed_read.reset(token)
 
 
 def has_failed_load(computation: BaseComputation):

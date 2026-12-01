@@ -303,6 +303,7 @@ def test_cli_failed_reload_preserves_a_queued_result_until_repair(tmp_path, chan
     ("before", "after", "expected"),
     [
         ("assert False", "from bridge import answer; assert answer == 1", ["FAIL", "FAIL (cached)", "FAIL (cached)", "PASS"]),
+        ("assert False", "from pytest import raises; raises(BaseException, getattr, bridge, 'answer')", ["FAIL", "FAIL (cached)", "FAIL (cached)", "FAIL"]),
         ("from config import value; assert value == 1", "assert False", ["PASS", "PASS (cached)", "FAIL", "FAIL (cached)"]),
     ],
 )
