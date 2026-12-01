@@ -296,6 +296,11 @@ class BaseReloader:
         self.on_changes({Path(file).resolve() for type, file in events if type is not Change.deleted})
 
     def on_changes(self, files: set[Path]):
+        self._reload_files(files)
+        call_post_reload_hooks()
+
+    def _reload_files(self, files: set[Path]):
+        # Keep pre hooks with source reloading so callers can run work before post hooks.
         path2module = get_path_module_map()
 
         call_pre_reload_hooks()
@@ -306,8 +311,6 @@ class BaseReloader:
                     module.load.invalidate()
                 else:
                     notify(path)
-
-        call_post_reload_hooks()
 
     @cached_property
     def _stop_event(self):

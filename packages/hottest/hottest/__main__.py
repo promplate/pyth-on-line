@@ -1,31 +1,21 @@
 import sys
-from collections.abc import Callable
+from contextlib import suppress
 from inspect import getsourcefile
 from pathlib import Path
-from typing import Any, override
-
-from termcolor import colored
+from typing import override
 
 from . import find_fixtures, find_test_functions, find_test_root, run_test
-from ._vendored_reactivity import derived
-from ._vendored_reactivity.hmr.core import HMR_CONTEXT, ReactiveModule, SyncReloader
-from ._vendored_reactivity.hmr.hooks import pre_reload
-
-rootdir = find_test_root(Path.cwd())
-
-if str(rootdir) not in sys.path:
-    sys.path.insert(0, str(rootdir))
+from ._vendored_reactivity.hmr.core import ReactiveModule, SyncReloader
+from ._vendored_reactivity.hmr.hooks import call_post_reload_hooks, call_pre_reload_hooks
+from .runner import TestRunner
 
 
-def _collect_tests():
+def _collect_tests(rootdir: Path):
     fixtures = find_fixtures(rootdir)
-
-    tests: list[Callable[[], Any]] = []
+    runner = TestRunner()
 
     for func in find_test_functions(rootdir):
 
-        @tests.append
-        @derived(check_equality=False, context=HMR_CONTEXT)
         def _(func=func):
             file = getsourcefile(func)
             assert file is not None
@@ -33,30 +23,44 @@ def _collect_tests():
             assert isinstance(module, ReactiveModule)
             func = getattr(module, func.__name__)
 
-            print(colored(f"{func.__module__}.", attrs=["dark"]) + str(func.__qualname__), end=" ", flush=True)
-            try:
-                run_test(func, fixtures)
-            except Exception:
-                print(colored("FAIL", "red"))
-            else:
-                print(colored("PASS", "green"))
+            run_test(func, fixtures)
 
-    return tests
+        runner.add(f"{func.__module__}.{func.__qualname__}", _)
+
+    return runner
 
 
 class Reloader(SyncReloader):
     def __init__(self):
+        rootdir = find_test_root(Path.cwd())
+        if str(rootdir) not in sys.path:
+            sys.path.insert(0, str(rootdir))
         super().__init__("")
-        self.tests = _collect_tests()
+        self.runner = _collect_tests(rootdir)
 
     @override
     def run_entry_file(self):
-        @pre_reload
-        def clear_terminal():
-            print("\033c", end="", flush=True)
+        self.runner.run_pending()
 
-        for test in self.tests:
-            test()
+    @override
+    def on_changes(self, files: set[Path]):
+        print("\033c", end="", flush=True)
+        self._reload_files(files)
+        self.run_entry_file()
+        call_post_reload_hooks()
+        self.runner.report_pending()
+
+    @override
+    def keep_watching_until_interrupt(self):
+        try:
+            with suppress(KeyboardInterrupt):
+                call_pre_reload_hooks()
+                self.run_entry_file()
+                call_post_reload_hooks()
+                self.runner.report_pending()
+                self.start_watching()
+        finally:
+            self.runner.dispose()
 
 
 def main():
