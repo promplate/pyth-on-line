@@ -3,7 +3,7 @@ from sys import platform
 from typing import Any, Protocol
 
 from .context import Context
-from .primitives import BaseDerived, Effect, _contains_retry, _equal, _pulled
+from .primitives import BaseDerived, Effect, _contains_retry, _equal, _pulled, read_observer
 
 type AsyncFunction[T] = Callable[[], Coroutine[Any, Any, T]]
 
@@ -90,6 +90,8 @@ class AsyncDerived[T](BaseDerived[Awaitable[T]]):
             return await self.fn()
 
     async def recompute(self):
+        observer = read_observer.get()
+        version = observer.version if observer is not None else 0
         retry = False
         try:
             value = await self._run_in_context()
@@ -97,6 +99,7 @@ class AsyncDerived[T](BaseDerived[Awaitable[T]]):
             retry = _contains_retry(exc)
             raise
         finally:
+            retry = retry or (observer is not None and observer.version != version)
             if retry or self._call_task is not None:
                 self.dirty = retry  # If invalidated before this run completes, stay dirty.
         if self._check_equality and _equal(value, self._value):

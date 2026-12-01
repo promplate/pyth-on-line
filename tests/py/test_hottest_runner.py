@@ -1,5 +1,3 @@
-from concurrent.futures import ThreadPoolExecutor
-from contextvars import ContextVar
 from json import loads
 from os import environ, pathsep
 from pathlib import Path
@@ -40,23 +38,6 @@ def test_notifications_are_deferred_deduplicated_and_run_in_collection_order(run
     runner.run_pending()
     runner.run_pending()
     assert calls == [("first", 1), ("second", 2)]
-
-
-def test_thread_pool_preserves_worker_context(runner):
-    request = ContextVar("request", default="caller")
-    expected = HMR_CONTEXT.signal("worker")
-    with ThreadPoolExecutor(1) as pool:
-        pool.submit(request.set, "worker").result()
-
-        def attempt():
-            assert pool.submit(request.get).result() == expected.get()
-            pool.submit(request.set, "updated").result()
-            assert request.get() == "caller"
-
-        runner.add("thread", attempt)
-        runner.run_pending()
-        assert runner.results[runner.tests[0]].outcome == "PASS"
-        assert pool.submit(request.get).result() == "updated"
 
 
 def test_interpreter_pool_accepts_shareable_calls(runner):
@@ -338,12 +319,34 @@ def test_cli_failed_reload_preserves_a_queued_result_until_repair(tmp_path, chan
         (
             "assert False",
             dedent("""\
-            from concurrent.futures import ThreadPoolExecutor
+            from builtins import submit
+            from contextvars import ContextVar
+            user = ContextVar("user", default="default")
+            user.set("caller")
             def read():
                 from config import value
+                assert user.get() == "worker"
                 return value
-            with ThreadPoolExecutor() as executor:
-                assert executor.submit(read).result() == 1
+            submit(user.set, "worker").result()
+            assert submit(read).result() == 1
+            assert user.get() == "caller"
+            """),
+            ["FAIL", "FAIL (cached)", "FAIL (cached)", "PASS"],
+        ),
+        (
+            "assert False",
+            dedent("""\
+            from threading import Thread
+            def read():
+                try:
+                    from config import value
+                    return value
+                except BaseException:
+                    return None
+            worker = Thread(target=read)
+            start = worker.start
+            start()
+            worker.join()
             """),
             ["FAIL", "FAIL (cached)", "FAIL (cached)", "PASS"],
         ),
@@ -366,6 +369,8 @@ def test_cli_edited_tests_check_their_current_source_dependencies(tmp_path, befo
     (tmp_path / "test_example.py").write_text(f"import bridge\ndef test_value():\n{before}\n", encoding="utf-8")
     result = run_cli(
         dedent("""\
+        import builtins
+        from concurrent.futures import ThreadPoolExecutor
         from pathlib import Path
         import watchfiles
         from watchfiles import Change
@@ -385,7 +390,9 @@ def test_cli_edited_tests_check_their_current_source_dependencies(tmp_path, befo
             yield {(Change.modified, str(config.resolve()))}
 
         watchfiles.watch = watch
-        main()
+        with ThreadPoolExecutor(1) as pool:
+            builtins.submit = pool.submit
+            main()
         """)
         .replace("BEFORE", repr(before))
         .replace("AFTER", repr(after)),
@@ -435,22 +442,26 @@ def test_cli_retries_a_lazy_load_error_after_equal_source_repair(tmp_path, body,
     assert error in result.stdout
 
 
-def test_cli_background_reads_do_not_belong_to_a_running_test(tmp_path):
+@mark.parametrize("old_attempt", [False, True])
+def test_cli_background_reads_do_not_belong_to_a_running_test(tmp_path, old_attempt):
     (tmp_path / "config.py").write_text("value = 1\n", encoding="utf-8")
     (tmp_path / "test_example.py").write_text(
         dedent("""\
         import config
-        from builtins import begin, done, version
+        from builtins import begin, done, launch, version
         def test_value():
             if version.get():
                 begin.set()
                 assert done.wait(2)
-        """),
+            elif OLD_ATTEMPT:
+                launch()
+        """).replace("OLD_ATTEMPT", str(old_attempt)),
         encoding="utf-8",
     )
     result = run_cli(
         dedent("""\
         import builtins
+        from concurrent.futures import ThreadPoolExecutor
         from pathlib import Path
         from threading import Event, Thread
         import watchfiles
@@ -472,8 +483,6 @@ def test_cli_background_reads_do_not_belong_to_a_running_test(tmp_path):
             finally:
                 done.set()
 
-        worker = Thread(target=read)
-        worker.start()
         post_reload(lambda: version.set(1))
         def watch(*args, **kwargs):
             config = Path("config.py")
@@ -481,10 +490,16 @@ def test_cli_background_reads_do_not_belong_to_a_running_test(tmp_path):
             yield {(Change.modified, str(config.resolve()))}
 
         watchfiles.watch = watch
-        main()
-        worker.join(4)
+        with ThreadPoolExecutor(1) as pool:
+            builtins.launch = lambda: pool.submit(read)
+            if not OLD_ATTEMPT:
+                worker = Thread(target=read)
+                worker.start()
+            main()
+            if not OLD_ATTEMPT:
+                worker.join(4)
         assert values == [1]
-        """),
+        """).replace("OLD_ATTEMPT", str(old_attempt)),
         tmp_path,
     )
     assert result.returncode == 0, result.stdout + result.stderr
@@ -492,16 +507,17 @@ def test_cli_background_reads_do_not_belong_to_a_running_test(tmp_path):
     assert [outcome + cached for outcome, cached in rows] == ["PASS", "PASS"]
 
 
-@mark.parametrize("asynchronous", [False, True])
-def test_cli_first_derived_read_retries_after_source_repair(tmp_path, asynchronous):
+@mark.parametrize(("asynchronous", "fallback", "runtime_error"), [(False, False, False), (True, False, False), (True, True, False), (False, False, True), (True, False, True)])
+def test_cli_first_derived_read_retries_after_source_repair(tmp_path, asynchronous, fallback, runtime_error):
     (tmp_path / "config.py").write_text("value = 0\n", encoding="utf-8")
     prefix, await_ = ("async ", "await ") if asynchronous else ("", "")
+    body = "    try:\n        return config.value\n    except BaseException:\n        return 1" if fallback else "    return config.value"
     (tmp_path / "test_example.py").write_text(
         "import config\n"
         "from builtins import gate\n"
         "from hottest._vendored_reactivity.hmr.core import HMR_CONTEXT\n"
         f"@HMR_CONTEXT.{'async_' if asynchronous else ''}derived\n"
-        f"{prefix}def computed(): return config.value\n"
+        f"{prefix}def computed():\n{body}\n"
         f"{prefix}def test_value(): assert gate.get() and {await_}computed()\n",
         encoding="utf-8",
     )
@@ -520,19 +536,19 @@ def test_cli_first_derived_read_retries_after_source_repair(tmp_path, asynchrono
         def watch(*args, **kwargs):
             config = Path("config.py")
             source = config.read_text()
-            config.write_text("value =")
+            config.write_text(SOURCE_ERROR)
             yield {(Change.modified, str(config.resolve()))}
             config.write_text(source)
             yield {(Change.modified, str(config.resolve()))}
 
         watchfiles.watch = watch
         main()
-        """),
+        """).replace("SOURCE_ERROR", repr("raise ValueError('bad config')\nvalue = 0\n" if runtime_error else "value =")),
         tmp_path,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     rows = findall(r"^test_example\.test_value (PASS|FAIL) \S+( \(cached\))?$", result.stdout, MULTILINE)
-    assert [outcome + cached for outcome, cached in rows] == ["FAIL", "FAIL (cached)", "FAIL"]
+    assert [outcome + cached for outcome, cached in rows] == ["FAIL", "FAIL" if runtime_error else "FAIL (cached)", "FAIL"]
 
 
 def test_cli_expected_derived_errors_do_not_validate_restored_dependencies(tmp_path):

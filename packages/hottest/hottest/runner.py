@@ -1,6 +1,5 @@
 from collections import Counter
 from collections.abc import Callable
-from concurrent import futures
 from dataclasses import dataclass
 from time import perf_counter
 from traceback import TracebackException
@@ -9,7 +8,8 @@ from typing import Literal, override
 from pytest import exit, fail, skip, xfail
 from termcolor import colored
 
-from ._vendored_reactivity.hmr.core import HMR_CONTEXT, ModuleNotReady, bind_source_context, ensure_valid_sources
+from ._context import install_context
+from ._vendored_reactivity.hmr.core import HMR_CONTEXT, ModuleNotReady, ensure_valid_sources
 from ._vendored_reactivity.primitives import BaseDerived, Effect, read_observer
 
 
@@ -20,49 +20,51 @@ class TestResult:
     error: TracebackException | None = None
 
 
+@dataclass(slots=True)
+class _Attempt:
+    active: bool = True
+    blocked: bool = False
+    retry_source: bool = False
+    version: int = 0
+
+    def on_read(self, computation: BaseDerived):
+        if not self.active:
+            return
+        try:
+            ensure_valid_sources(computation)
+        except ModuleNotReady:
+            self.blocked = True
+            self.version += 1
+            raise
+
+    def on_load_error(self):
+        if self.active:
+            self.retry_source = True
+            self.version += 1
+
+
 class TestTask(Effect[None]):
     def __init__(self, name: str, run: Callable[[], None], enqueue: Callable[["TestTask"], None]):
         self.name = name
         self.enqueue = enqueue
         super().__init__(run, call_immediately=False, context=HMR_CONTEXT)
-        self.on_read = self._on_read
-        self.blocked = False
-        self.retry_source = False
+        self.attempt = _Attempt(active=False)
 
     @override
     def trigger(self):
         self.enqueue(self)
 
     def execute(self):
-        self.blocked = False
-        self.retry_source = False
-        original_submit = futures.ThreadPoolExecutor.submit
-
-        def submit(executor, fn, /, *args, **kwargs):
-            if read_observer.get() is not None and not isinstance(executor, getattr(futures, "InterpreterPoolExecutor", ())):
-                fn = bind_source_context(fn)
-            return original_submit(executor, fn, *args, **kwargs)
-
-        token = read_observer.set(self)
-        futures.ThreadPoolExecutor.submit = submit
+        self.attempt = attempt = _Attempt()
+        token = read_observer.set(attempt)
         try:
             result = super().trigger()
-            if self.blocked:
+            if attempt.blocked:
                 raise ModuleNotReady
             return result
         finally:
-            futures.ThreadPoolExecutor.submit = original_submit
+            attempt.active = False
             read_observer.reset(token)
-
-    def _on_read(self, computation: BaseDerived):
-        try:
-            ensure_valid_sources(computation)
-        except ModuleNotReady:
-            self.blocked = True
-            raise
-
-    def _on_load_error(self):
-        self.retry_source = True
 
 
 class TestRunner:
@@ -71,6 +73,7 @@ class TestRunner:
         self.pending: set[TestTask] = set()
         self.results: dict[TestTask, TestResult] = {}
         self.running = False
+        self._restore_context = install_context()
 
     def add(self, name: str, run: Callable[[], None]):
         task = TestTask(name, run, self.enqueue)
@@ -114,7 +117,7 @@ class TestRunner:
                     result = TestResult(outcome, perf_counter() - start, TracebackException.from_exception(exc))
                 else:
                     result = TestResult("PASS", perf_counter() - start)
-                if test.retry_source or test.blocked:
+                if test.attempt.retry_source or test.attempt.blocked:
                     self.pending.add(test)
                 self.results[test] = result
                 completed.add(test)
@@ -147,6 +150,9 @@ class TestRunner:
             print(f"{len(self.pending)} test(s) queued for the next file change.", flush=True)
 
     def dispose(self):
-        for test in self.tests:
-            test.dispose()
-        self.pending.clear()
+        try:
+            for test in self.tests:
+                test.dispose()
+            self.pending.clear()
+        finally:
+            self._restore_context()

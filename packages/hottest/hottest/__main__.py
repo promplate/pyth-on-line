@@ -10,20 +10,24 @@ from .runner import TestRunner
 
 
 def _collect_tests(rootdir: Path):
-    fixtures = find_fixtures(rootdir)
     runner = TestRunner()
+    try:
+        fixtures = find_fixtures(rootdir)
 
-    for module, name, method_name in _find_test_targets(rootdir):
+        for module, name, method_name in _find_test_targets(rootdir):
 
-        def _(module=module, name=name, method_name=method_name):
-            assert isinstance(module, ReactiveModule)
-            func = getattr(module, name)
-            if method_name is not None:
-                func = getattr(func(), method_name)
-            run_test(func, fixtures)
+            def _(module=module, name=name, method_name=method_name):
+                assert isinstance(module, ReactiveModule)
+                func = getattr(module, name)
+                if method_name is not None:
+                    func = getattr(func(), method_name)
+                run_test(func, fixtures)
 
-        test_name = name if method_name is None else f"{name}.{method_name}"
-        runner.add(f"{module.__name__}.{test_name}", _)
+            test_name = name if method_name is None else f"{name}.{method_name}"
+            runner.add(f"{module.__name__}.{test_name}", _)
+    except BaseException:
+        runner.dispose()
+        raise
 
     return runner
 

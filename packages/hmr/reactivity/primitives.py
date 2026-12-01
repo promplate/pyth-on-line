@@ -1,6 +1,6 @@
 from collections.abc import Callable
 from contextvars import ContextVar
-from typing import Any, Literal, Self, overload
+from typing import Any, Literal, Protocol, Self, overload
 from weakref import WeakSet
 
 from .context import Context, default_context
@@ -60,8 +60,6 @@ class Subscribable:
 
 
 class BaseComputation[T]:
-    on_read: Callable[["BaseDerived"], None] | None = None
-
     def __init__(self, *, context: Context | None = None):
         super().__init__()
         self.dependencies = WeakSet[Subscribable]()
@@ -99,7 +97,16 @@ class BaseComputation[T]:
     """
 
 
-read_observer = ContextVar[BaseComputation | None]("read_observer", default=None)
+class ReadObserver(Protocol):
+    active: bool
+    version: int
+
+    def on_read(self, computation: "BaseDerived") -> None: ...
+
+    def on_load_error(self) -> None: ...
+
+
+read_observer = ContextVar[ReadObserver | None]("read_observer", default=None)
 
 
 class Signal[T](Subscribable):
@@ -267,8 +274,13 @@ class BaseDerived[T](Subscribable, BaseComputation[T]):
         self.dirty = True
 
     def _validate_read(self):
-        if (observer := read_observer.get()) is not None and (on_read := observer.on_read) is not None:
-            on_read(self)
+        if (observer := read_observer.get()) is not None:
+            try:
+                observer.on_read(self)
+            except BaseException as exc:
+                if _contains_retry(exc):
+                    self.dirty = True
+                raise
 
     def _sync_dirty_deps(self) -> Any:
         current_computations = self.context.leaf.current_computations
@@ -287,6 +299,8 @@ class Derived[T](BaseDerived[T]):
         self._value = self.UNSET
 
     def recompute(self):
+        observer = read_observer.get()
+        version = observer.version if observer is not None else 0
         with self._enter():
             retry = False
             try:
@@ -295,7 +309,7 @@ class Derived[T](BaseDerived[T]):
                 retry = _contains_retry(exc)
                 raise
             finally:
-                self.dirty = retry
+                self.dirty = retry or (observer is not None and observer.version != version)
             if self._check_equality and _equal(value, self._value):
                 return
             if self._value is self.UNSET:
