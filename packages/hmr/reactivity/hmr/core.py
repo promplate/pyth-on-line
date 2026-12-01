@@ -173,6 +173,20 @@ class _LoadScope:
 _loading = ContextVar[_LoadScope | None]("source_loading", default=None)
 
 
+def bind_source_context[**P, T](fn: Callable[P, T]) -> Callable[P, T]:
+    bindings: list[tuple[ContextVar[Any], Any]] = [(variable, variable.get()) for variable in (read_observer, _loading, HMR_CONTEXT.async_execution_context)]
+
+    def run(*args: P.args, **kwargs: P.kwargs) -> T:
+        tokens = [variable.set(value) for variable, value in bindings]
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            for token in reversed(tokens):
+                token.var.reset(token)
+
+    return run
+
+
 def has_failed_load(computation: BaseComputation):
     if not _failed_loads:
         return False

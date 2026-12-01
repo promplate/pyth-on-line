@@ -1,3 +1,5 @@
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from json import loads
 from os import environ, pathsep
 from pathlib import Path
@@ -9,7 +11,7 @@ from textwrap import dedent, indent
 from hottest import run_test
 from hottest._vendored_reactivity.hmr.core import HMR_CONTEXT, ModuleNotReady
 from hottest.runner import TestRunner as Runner
-from pytest import exit, fail, fixture, mark, raises, skip, xfail
+from pytest import exit, fail, fixture, importorskip, mark, raises, skip, xfail
 
 
 @fixture
@@ -38,6 +40,36 @@ def test_notifications_are_deferred_deduplicated_and_run_in_collection_order(run
     runner.run_pending()
     runner.run_pending()
     assert calls == [("first", 1), ("second", 2)]
+
+
+def test_thread_pool_preserves_worker_context(runner):
+    request = ContextVar("request", default="caller")
+    expected = HMR_CONTEXT.signal("worker")
+    with ThreadPoolExecutor(1) as pool:
+        pool.submit(request.set, "worker").result()
+
+        def attempt():
+            assert pool.submit(request.get).result() == expected.get()
+            pool.submit(request.set, "updated").result()
+            assert request.get() == "caller"
+
+        runner.add("thread", attempt)
+        runner.run_pending()
+        assert runner.results[runner.tests[0]].outcome == "PASS"
+        assert pool.submit(request.get).result() == "updated"
+
+
+def test_interpreter_pool_accepts_shareable_calls(runner):
+    interpreter = importorskip("concurrent.futures.interpreter", exc_type=ImportError)
+    value = HMR_CONTEXT.signal(-7)
+    with interpreter.InterpreterPoolExecutor(1) as pool:
+
+        def attempt():
+            assert pool.submit(abs, value.get()).result() == 7
+
+        runner.add("interpreter", attempt)
+        runner.run_pending()
+        assert runner.results[runner.tests[0]].outcome == "PASS"
 
 
 def test_fixture_body_and_teardown_writes_update_app_effects_without_rerunning_tests(runner):
