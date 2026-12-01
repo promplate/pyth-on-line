@@ -13,11 +13,11 @@ from site import getsitepackages, getusersitepackages
 from sysconfig import get_paths
 from types import ModuleType, TracebackType
 from typing import Any, Self
-from weakref import WeakValueDictionary
+from weakref import WeakSet, WeakValueDictionary
 
 from .. import derived_method
 from ..context import Context
-from ..primitives import BaseDerived, Derived, Signal
+from ..primitives import BaseComputation, BaseDerived, Derived, Signal
 from ._common import HMR_CONTEXT
 from .fs import add_filter, notify, setup_fs_audithook
 from .hooks import call_post_reload_hooks, call_pre_reload_hooks
@@ -90,6 +90,7 @@ class ReactiveModule(ModuleType):
 
     @derived_method(context=HMR_CONTEXT)
     def __load(self):
+        _failed_loads.add(self.__load)
         try:
             file = self.__file
             ast = parse(file.read_text("utf-8"), str(file))
@@ -105,6 +106,7 @@ class ReactiveModule(ModuleType):
             self.__doc__ = get_docstring(ast)
             exec(code, self.__namespace, self.__namespace_proxy)  # https://github.com/python/cpython/issues/121306
             self.__namespace_proxy.update(self.__namespace)
+            _failed_loads.discard(self.__load)
         finally:
             load = self.__load
             assert ismethod(load.fn)  # for type narrowing
@@ -142,6 +144,24 @@ class ReactiveModule(ModuleType):
         if is_called_internally():
             return super().__setattr__(name, value)
         self.__namespace_proxy[name] = value
+
+
+_failed_loads: WeakSet[Derived] = WeakSet()
+
+
+def has_failed_load(computation: BaseComputation):
+    if not _failed_loads:
+        return False
+    pending = [computation]
+    visited = set()
+    while pending:
+        current = pending.pop()
+        if current in _failed_loads:
+            return True
+        if current not in visited:
+            visited.add(current)
+            pending.extend(dep for dep in current.dependencies if isinstance(dep, BaseComputation))
+    return False
 
 
 class ReactiveModuleLoader(Loader):

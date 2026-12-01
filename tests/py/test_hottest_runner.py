@@ -136,6 +136,35 @@ def test_pytest_exit_propagates_even_from_an_xfail_marked_test(runner, capsys):
     assert "already failed" in report
 
 
+def test_grouped_pytest_failure_is_recorded_and_recovers(runner):
+    version = HMR_CONTEXT.signal(0)
+
+    def attempt():
+        if version.get() == 0:
+            raise BaseExceptionGroup("failure", [fail.Exception("failed")])
+
+    runner.add("grouped", lambda: run_test(attempt, {}))
+    runner.run_pending()
+    assert [result.outcome for result in runner.results.values()] == ["FAIL"]
+    version.set(1)
+    runner.run_pending()
+    assert [result.outcome for result in runner.results.values()] == ["PASS"]
+
+
+def test_grouped_exit_propagates_from_an_xfail_marked_test(runner):
+    value = HMR_CONTEXT.signal(0)
+
+    @mark.xfail
+    def stop():
+        value.get()
+        raise ExceptionGroup("outer", [ExceptionGroup("inner", [exit.Exception("stop watching")])])
+
+    runner.add("stop", lambda: run_test(stop, {}))
+    with raises(BaseExceptionGroup) as error:
+        runner.run_pending()
+    assert error.value.subgroup(exit.Exception) is not None
+
+
 def run_cli(script, cwd):
     packages = Path(__file__).resolve().parents[2] / "packages"
     env = {**environ, "PYTHONPATH": pathsep.join(str(packages / name) for name in ("hottest", "hmr")), "NO_COLOR": "1"}
@@ -169,6 +198,9 @@ def test_cli_file_change_runs_the_updated_function_between_reload_hooks(tmp_path
         events.append("source")
         def test_value():
             events.append("test-old")
+        class TestCases:
+            def test_method(self):
+                events.append("method-old")
         """),
         encoding="utf-8",
     )
@@ -188,7 +220,7 @@ def test_cli_file_change_runs_the_updated_function_between_reload_hooks(tmp_path
         def watch(*args, **kwargs):
             events.clear()
             file = Path("test_example.py")
-            file.write_text(file.read_text().replace("test-old", "test-new"))
+            file.write_text(file.read_text().replace("-old", "-new"))
             yield {(Change.modified, str(file.resolve()))}
             raise BaseExceptionGroup("interrupted", [KeyboardInterrupt()])
 
@@ -198,4 +230,63 @@ def test_cli_file_change_runs_the_updated_function_between_reload_hooks(tmp_path
         """)
     result = run_cli(script, tmp_path)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert loads(result.stdout.splitlines()[-1]) == ["pre", "source", "test-new", "post"]
+    assert loads(result.stdout.splitlines()[-1]) == ["pre", "source", "test-new", "method-new", "post"]
+
+
+@mark.parametrize("changed_module", ["test_example", "dependency"])
+def test_cli_failed_reload_preserves_a_queued_result_until_repair(tmp_path, changed_module):
+    (tmp_path / "dependency.py").write_text("expected = 1\n", encoding="utf-8")
+    (tmp_path / "test_example.py").write_text(
+        dedent("""\
+        from builtins import calls, value
+        from dependency import expected
+        def test_value():
+            calls.append(value.get())
+            assert value.get() == expected
+        """),
+        encoding="utf-8",
+    )
+    (tmp_path / "test_other.py").write_text(
+        dedent("""\
+        from builtins import other_calls, value
+        def test_other():
+            other_calls.append(value.get())
+        """),
+        encoding="utf-8",
+    )
+    result = run_cli(
+        dedent("""\
+        import builtins
+        from json import dumps
+        from pathlib import Path
+        import watchfiles
+        from watchfiles import Change
+        from hottest.__main__ import main
+        from hottest._vendored_reactivity.hmr.core import HMR_CONTEXT
+        from hottest._vendored_reactivity.hmr.hooks import post_reload
+
+        builtins.calls = calls = []
+        builtins.other_calls = other_calls = []
+        builtins.value = value = HMR_CONTEXT.signal(0)
+        post_reload(lambda: value.set(1))
+
+        def watch(*args, **kwargs):
+            file = Path("CHANGED_MODULE.py")
+            source = file.read_text()
+            file.write_text("def test_value(")
+            yield {(Change.modified, str(file.resolve()))}
+            assert calls == [0]
+            assert other_calls == [0, 1]
+            file.write_text(source)
+            yield {(Change.modified, str(file.resolve()))}
+
+        watchfiles.watch = watch
+        main()
+        print(dumps(calls))
+        """).replace("CHANGED_MODULE", changed_module),
+        tmp_path,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert loads(result.stdout.splitlines()[-1]) == [0, 1]
+    assert search(r"^test_example\.test_value FAIL .*\(cached\)$", result.stdout, MULTILINE)
+    assert "test_example.test_value PASS" in result.stdout

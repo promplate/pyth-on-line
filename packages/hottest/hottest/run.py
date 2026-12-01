@@ -24,6 +24,8 @@ def run_test(func: Callable[..., Any], fixtures: dict[str, Callable[[], Any]]):
     except exit.Exception:
         raise
     except Exception as e:
+        if isinstance(e, BaseExceptionGroup) and e.subgroup(exit.Exception):
+            raise
         marks: list[Mark] = getattr(func, "pytestmark", [])
         for mark in marks:
             if mark.name == "xfail":

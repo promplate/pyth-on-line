@@ -1,4 +1,5 @@
 import sys
+from functools import partial
 from inspect import getsourcefile
 from pathlib import Path
 from typing import override
@@ -13,18 +14,20 @@ def _collect_tests(rootdir: Path):
     fixtures = find_fixtures(rootdir)
     runner = TestRunner()
 
-    for func in find_test_functions(rootdir):
+    for collected in find_test_functions(rootdir):
+        cls, func = collected.args if isinstance(collected, partial) else (None, collected)
 
-        def _(func=func):
-            file = getsourcefile(func)
+        def _(func=func, cls=cls):
+            file = getsourcefile(func if cls is None else cls)
             assert file is not None
             module = ReactiveModule.instances[Path(file).resolve()]
             assert isinstance(module, ReactiveModule)
-            func = getattr(module, func.__name__)
+            target = module if cls is None else getattr(module, cls.__name__)()
+            run_test(getattr(target, func.__name__), fixtures)
 
-            run_test(func, fixtures)
-
-        runner.add(f"{func.__module__}.{func.__qualname__}", _)
+        owner = func if cls is None else cls
+        name = func.__qualname__ if cls is None else f"{cls.__qualname__}.{func.__name__}"
+        runner.add(f"{owner.__module__}.{name}", _)
 
     return runner
 

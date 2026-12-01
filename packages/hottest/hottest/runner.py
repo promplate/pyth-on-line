@@ -8,7 +8,7 @@ from typing import Literal, override
 from pytest import exit, fail, skip, xfail
 from termcolor import colored
 
-from ._vendored_reactivity.hmr.core import HMR_CONTEXT
+from ._vendored_reactivity.hmr.core import HMR_CONTEXT, has_failed_load
 from ._vendored_reactivity.primitives import Effect
 
 
@@ -55,7 +55,7 @@ class TestRunner:
         self.running = True
         try:
             for test in self.tests:
-                if test not in self.pending:
+                if test not in self.pending or has_failed_load(test):
                     continue
                 self.pending.remove(test)
                 start = perf_counter()
@@ -63,7 +63,9 @@ class TestRunner:
                     test.execute()
                 except exit.Exception:
                     raise
-                except (Exception, fail.Exception, skip.Exception) as exc:
+                except (Exception, fail.Exception, skip.Exception, BaseExceptionGroup) as exc:
+                    if isinstance(exc, BaseExceptionGroup) and (exc.subgroup(exit.Exception) or exc.split((Exception, fail.Exception, skip.Exception))[1]):
+                        raise
                     outcome = "SKIP" if isinstance(exc, skip.Exception) else "XFAIL" if isinstance(exc, xfail.Exception) else "FAIL"
                     result = TestResult(outcome, perf_counter() - start, TracebackException.from_exception(exc))
                 else:
