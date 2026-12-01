@@ -4,7 +4,7 @@ from pathlib import Path
 from re import MULTILINE, findall, search
 from subprocess import run
 from sys import executable
-from textwrap import dedent
+from textwrap import dedent, indent
 
 from hottest import run_test
 from hottest._vendored_reactivity.hmr.core import HMR_CONTEXT, ModuleNotReady
@@ -245,11 +245,14 @@ def test_cli_failed_reload_preserves_a_queued_result_until_repair(tmp_path, chan
     (tmp_path / "dependency.py").write_text("expected = 1\n", encoding="utf-8")
     (tmp_path / "test_example.py").write_text(
         dedent("""\
-        from builtins import calls, value
-        from dependency import expected
+        from builtins import value
+        from hottest._vendored_reactivity.hmr.core import HMR_CONTEXT
+        @HMR_CONTEXT.derived
+        def expected():
+            from dependency import expected
+            return expected
         def test_value():
-            calls.append(value.get())
-            assert value.get() == expected
+            assert value.get() == expected()
         """),
         encoding="utf-8",
     )
@@ -264,7 +267,6 @@ def test_cli_failed_reload_preserves_a_queued_result_until_repair(tmp_path, chan
     result = run_cli(
         dedent("""\
         import builtins
-        from json import dumps
         from pathlib import Path
         import watchfiles
         from watchfiles import Change
@@ -272,7 +274,6 @@ def test_cli_failed_reload_preserves_a_queued_result_until_repair(tmp_path, chan
         from hottest._vendored_reactivity.hmr.core import HMR_CONTEXT
         from hottest._vendored_reactivity.hmr.hooks import post_reload
 
-        builtins.calls = calls = []
         builtins.other_calls = other_calls = []
         builtins.value = value = HMR_CONTEXT.signal(0)
         post_reload(lambda: value.set(1))
@@ -282,35 +283,45 @@ def test_cli_failed_reload_preserves_a_queued_result_until_repair(tmp_path, chan
             source = file.read_text()
             file.write_text("def test_value(")
             yield {(Change.modified, str(file.resolve()))}
-            assert calls == [0]
             assert other_calls == [0, 1]
             file.write_text(source)
             yield {(Change.modified, str(file.resolve()))}
 
         watchfiles.watch = watch
         main()
-        print(dumps(calls))
         """).replace("CHANGED_MODULE", changed_module),
         tmp_path,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert loads(result.stdout.splitlines()[-1]) == [0, 1]
-    assert search(r"^test_example\.test_value FAIL .*\(cached\)$", result.stdout, MULTILINE)
-    assert "test_example.test_value PASS" in result.stdout
+    rows = findall(r"^test_example\.test_value (PASS|FAIL) \S+( \(cached\))?$", result.stdout, MULTILINE)
+    assert [outcome + cached for outcome, cached in rows] == ["FAIL", "FAIL (cached)", "PASS"]
 
 
 @mark.parametrize(
     ("before", "after", "expected"),
     [
         ("assert False", "from bridge import answer; assert answer == 1", ["FAIL", "FAIL (cached)", "FAIL (cached)", "PASS"]),
-        ("assert False", "from pytest import raises; raises(BaseException, getattr, bridge, 'answer')", ["FAIL", "FAIL (cached)", "FAIL (cached)", "FAIL"]),
         ("from config import value; assert value == 1", "assert False", ["PASS", "PASS (cached)", "FAIL", "FAIL (cached)"]),
+        ("assert False", "from pytest import raises; raises(BaseException, getattr, bridge, 'answer')", ["FAIL", "FAIL (cached)", "FAIL (cached)", "FAIL"]),
+        (
+            "assert False",
+            dedent("""\
+            from concurrent.futures import ThreadPoolExecutor
+            def read():
+                from config import value
+                return value
+            with ThreadPoolExecutor() as executor:
+                assert executor.submit(read).result() == 1
+            """),
+            ["FAIL", "FAIL (cached)", "FAIL (cached)", "PASS"],
+        ),
     ],
 )
 def test_cli_edited_tests_check_their_current_source_dependencies(tmp_path, before, after, expected):
+    before, after = (indent(body, "    ") for body in (before, after))
     (tmp_path / "config.py").write_text("value = 1\n", encoding="utf-8")
     (tmp_path / "bridge.py").write_text("from config import value\nanswer = value\n", encoding="utf-8")
-    (tmp_path / "test_example.py").write_text(f"import bridge\ndef test_value(): {before}\n", encoding="utf-8")
+    (tmp_path / "test_example.py").write_text(f"import bridge\ndef test_value():\n{before}\n", encoding="utf-8")
     result = run_cli(
         dedent("""\
         from pathlib import Path
@@ -341,6 +352,93 @@ def test_cli_edited_tests_check_their_current_source_dependencies(tmp_path, befo
     assert result.returncode == 0, result.stdout + result.stderr
     rows = findall(r"^test_example\.test_value (PASS|FAIL) \S+( \(cached\))?$", result.stdout, MULTILINE)
     assert [outcome + cached for outcome, cached in rows] == expected
+
+
+def test_cli_retries_a_lazy_load_error_after_equal_source_repair(tmp_path):
+    (tmp_path / "config.py").write_text("value = 1\n", encoding="utf-8")
+    (tmp_path / "test_example.py").write_text("import config\ndef test_value(): assert True\n", encoding="utf-8")
+    result = run_cli(
+        dedent("""\
+        from pathlib import Path
+        import watchfiles
+        from watchfiles import Change
+        from hottest.__main__ import main
+
+        def watch(*args, **kwargs):
+            config = Path("config.py")
+            source = config.read_text()
+            config.write_text("raise ValueError('bad config')\\nvalue = 1\\n")
+            yield {(Change.modified, str(config.resolve()))}
+            test = Path("test_example.py")
+            test.write_text(test.read_text().replace("assert True", "assert config.value == 1"))
+            yield {(Change.modified, str(test.resolve()))}
+            config.write_text(source)
+            yield {(Change.modified, str(config.resolve()))}
+
+        watchfiles.watch = watch
+        main()
+        """),
+        tmp_path,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    rows = findall(r"^test_example\.test_value (PASS|FAIL) \S+( \(cached\))?$", result.stdout, MULTILINE)
+    assert [outcome + cached for outcome, cached in rows] == ["PASS", "PASS (cached)", "FAIL", "PASS"]
+    assert "ValueError: bad config" in result.stdout
+
+
+def test_cli_expected_derived_errors_do_not_validate_restored_dependencies(tmp_path):
+    (tmp_path / "config.py").write_text("value = 1\n", encoding="utf-8")
+    (tmp_path / "test_example.py").write_text(
+        dedent("""\
+        import config
+        from builtins import fail_compute, trigger
+        from hottest._vendored_reactivity.hmr.core import HMR_CONTEXT
+        from pytest import raises
+        @HMR_CONTEXT.derived
+        def computed():
+            if fail_compute[0]:
+                raise ValueError("expected")
+            return config.value
+        def test_value():
+            if trigger.get() == 0:
+                assert computed() == 1
+            else:
+                computed.invalidate()
+                with raises(ValueError, match="expected"):
+                    computed()
+        """),
+        encoding="utf-8",
+    )
+    result = run_cli(
+        dedent("""\
+        import builtins
+        from pathlib import Path
+        import watchfiles
+        from watchfiles import Change
+        from hottest.__main__ import main
+        from hottest._vendored_reactivity.hmr.core import HMR_CONTEXT
+        from hottest._vendored_reactivity.hmr.hooks import post_reload
+
+        builtins.trigger = trigger = HMR_CONTEXT.signal(0)
+        builtins.fail_compute = fail_compute = [False]
+        @post_reload
+        def prepare():
+            fail_compute[0] = True
+            trigger.set(1)
+
+        def watch(*args, **kwargs):
+            file = Path("config.py")
+            file.write_text("value =")
+            yield {(Change.modified, str(file.resolve()))}
+
+        watchfiles.watch = watch
+        main()
+        """),
+        tmp_path,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    rows = findall(r"^test_example\.test_value (PASS|FAIL) \S+( \(cached\))?$", result.stdout, MULTILINE)
+    assert [outcome + cached for outcome, cached in rows] == ["PASS", "PASS"]
 
 
 def test_grouped_source_retry_keeps_the_result_and_pending_attempt(runner, capsys):

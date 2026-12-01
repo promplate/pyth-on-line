@@ -51,6 +51,8 @@ class Subscribable:
 
 
 class BaseComputation[T]:
+    on_read: Callable[["BaseDerived"], None] | None = None
+
     def __init__(self, *, context: Context | None = None):
         super().__init__()
         self.dependencies = WeakSet[Subscribable]()
@@ -252,6 +254,11 @@ class BaseDerived[T](Subscribable, BaseComputation[T]):
         super().__init__(context=context)
         self.dirty = True
 
+    def _validate_read(self):
+        for computation in self.context.leaf.current_computations:
+            if (on_read := computation.on_read) is not None:
+                on_read(self)
+
     def _sync_dirty_deps(self) -> Any:
         current_computations = self.context.leaf.current_computations
         for dep in self.dependencies:
@@ -289,6 +296,7 @@ class Derived[T](BaseDerived[T]):
         if self.dirty:
             self.recompute()
 
+        self._validate_read()
         return self._value
 
     def trigger(self):

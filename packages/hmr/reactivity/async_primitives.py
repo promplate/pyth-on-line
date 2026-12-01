@@ -135,6 +135,7 @@ class AsyncDerived[T](BaseDerived[Awaitable[T]]):
                 else:
                     task = self._call_task = self.start(self.recompute)
                     await task
+            self._validate_read()
             return self._value
         finally:
             self._call_task = None

@@ -8,8 +8,8 @@ from typing import Literal, override
 from pytest import exit, fail, skip, xfail
 from termcolor import colored
 
-from ._vendored_reactivity.hmr.core import HMR_CONTEXT, ModuleNotReady, require_valid_sources
-from ._vendored_reactivity.primitives import Effect
+from ._vendored_reactivity.hmr.core import HMR_CONTEXT, ModuleNotReady, ensure_valid_sources
+from ._vendored_reactivity.primitives import BaseDerived, Effect
 
 
 @dataclass(frozen=True)
@@ -24,15 +24,31 @@ class TestTask(Effect[None]):
         self.name = name
         self.enqueue = enqueue
         super().__init__(run, call_immediately=False, context=HMR_CONTEXT)
+        self.on_read = self._on_read
+        self.blocked = False
+        self.retry_source = False
 
     @override
     def trigger(self):
         self.enqueue(self)
 
     def execute(self):
-        # Let Context.enter restore dependencies before classifying failures.
-        with require_valid_sources():
-            return super().trigger()
+        self.blocked = False
+        self.retry_source = False
+        result = super().trigger()
+        if self.blocked:
+            raise ModuleNotReady
+        return result
+
+    def _on_read(self, computation: BaseDerived):
+        try:
+            ensure_valid_sources(computation)
+        except ModuleNotReady:
+            self.blocked = True
+            raise
+
+    def _on_load_error(self):
+        self.retry_source = True
 
 
 class TestRunner:
@@ -78,6 +94,8 @@ class TestRunner:
                                 raise errors from None
                             raise
                         exc = errors
+                    if test.retry_source:
+                        self.pending.add(test)
                     outcome = "SKIP" if isinstance(exc, skip.Exception) else "XFAIL" if isinstance(exc, xfail.Exception) else "FAIL"
                     result = TestResult(outcome, perf_counter() - start, TracebackException.from_exception(exc))
                 else:

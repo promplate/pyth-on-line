@@ -2,8 +2,7 @@ import builtins
 import sys
 from ast import get_docstring, parse
 from collections.abc import Callable, Iterable, MutableMapping, Sequence
-from contextlib import contextmanager, suppress
-from contextvars import ContextVar
+from contextlib import suppress
 from functools import cached_property
 from importlib.abc import Loader, MetaPathFinder
 from importlib.machinery import ModuleSpec
@@ -35,8 +34,7 @@ class Name(Signal, BaseDerived):
     def get(self, track=True):
         self._sync_dirty_deps()
         value = super().get(track)
-        if (reject := _reject_failed_read.get()) is not None and has_failed_load(self) and not any(computation in _failed_loads for computation in self.context.leaf.current_computations):
-            reject()
+        self._validate_read()
         return value
 
 
@@ -119,6 +117,10 @@ class ReactiveModule(ModuleType):
                     # unsubscribe it because we want invalidation to be fine-grained
                     dep.subscribers.remove(load)
                     load.dependencies.remove(dep)
+            if load in _failed_loads:
+                for computation in load.context.leaf.current_computations:
+                    if callback := getattr(computation, "_on_load_error", None):
+                        callback()
 
     @property
     def load(self):
@@ -151,29 +153,10 @@ class ReactiveModule(ModuleType):
 
 
 _failed_loads: WeakSet[Derived] = WeakSet()
-_reject_failed_read = ContextVar[Callable[[], None] | None]("reject_failed_read", default=None)
 
 
 class ModuleNotReady(BaseException):
     pass
-
-
-@contextmanager
-def require_valid_sources():
-    failed_read = False
-
-    def reject():
-        nonlocal failed_read
-        failed_read = True
-        raise ModuleNotReady
-
-    token = _reject_failed_read.set(reject)
-    try:
-        yield
-        if failed_read:
-            raise ModuleNotReady
-    finally:
-        _reject_failed_read.reset(token)
 
 
 def has_failed_load(computation: BaseComputation):
@@ -189,6 +172,11 @@ def has_failed_load(computation: BaseComputation):
             visited.add(current)
             pending.extend(dep for dep in current.dependencies if isinstance(dep, BaseComputation))
     return False
+
+
+def ensure_valid_sources(computation: BaseDerived):
+    if has_failed_load(computation) and not any(current in _failed_loads for current in computation.context.leaf.current_computations):
+        raise ModuleNotReady
 
 
 class ReactiveModuleLoader(Loader):
