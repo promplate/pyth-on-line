@@ -1,8 +1,17 @@
 from collections.abc import Callable
+from contextvars import ContextVar
 from typing import Any, Literal, Self, overload
 from weakref import WeakSet
 
 from .context import Context, default_context
+
+
+class _RetryComputation(BaseException):
+    pass
+
+
+def _contains_retry(exc: BaseException):
+    return isinstance(exc, _RetryComputation) or (isinstance(exc, BaseExceptionGroup) and exc.subgroup(_RetryComputation) is not None)
 
 
 def _equal(a, b):
@@ -88,6 +97,9 @@ class BaseComputation[T]:
     * * *
     Consider `"ignore"` only when extending this library and manually managing dependencies. Use with caution.
     """
+
+
+read_observer = ContextVar[BaseComputation | None]("read_observer", default=None)
 
 
 class Signal[T](Subscribable):
@@ -255,9 +267,8 @@ class BaseDerived[T](Subscribable, BaseComputation[T]):
         self.dirty = True
 
     def _validate_read(self):
-        for computation in self.context.leaf.current_computations:
-            if (on_read := computation.on_read) is not None:
-                on_read(self)
+        if (observer := read_observer.get()) is not None and (on_read := observer.on_read) is not None:
+            on_read(self)
 
     def _sync_dirty_deps(self) -> Any:
         current_computations = self.context.leaf.current_computations
@@ -277,10 +288,14 @@ class Derived[T](BaseDerived[T]):
 
     def recompute(self):
         with self._enter():
+            retry = False
             try:
                 value = self.fn()
+            except BaseException as exc:
+                retry = _contains_retry(exc)
+                raise
             finally:
-                self.dirty = False
+                self.dirty = retry
             if self._check_equality and _equal(value, self._value):
                 return
             if self._value is self.UNSET:

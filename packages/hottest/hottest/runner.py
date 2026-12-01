@@ -1,5 +1,7 @@
 from collections import Counter
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import dataclass
 from time import perf_counter
 from traceback import TracebackException
@@ -9,7 +11,7 @@ from pytest import exit, fail, skip, xfail
 from termcolor import colored
 
 from ._vendored_reactivity.hmr.core import HMR_CONTEXT, ModuleNotReady, ensure_valid_sources
-from ._vendored_reactivity.primitives import BaseDerived, Effect
+from ._vendored_reactivity.primitives import BaseDerived, Effect, read_observer
 
 
 @dataclass(frozen=True)
@@ -35,10 +37,23 @@ class TestTask(Effect[None]):
     def execute(self):
         self.blocked = False
         self.retry_source = False
-        result = super().trigger()
-        if self.blocked:
-            raise ModuleNotReady
-        return result
+        original_submit = ThreadPoolExecutor.submit
+
+        def submit(executor, fn, /, *args, **kwargs):
+            if read_observer.get() is not None:
+                return original_submit(executor, copy_context().run, fn, *args, **kwargs)
+            return original_submit(executor, fn, *args, **kwargs)
+
+        token = read_observer.set(self)
+        ThreadPoolExecutor.submit = submit
+        try:
+            result = super().trigger()
+            if self.blocked:
+                raise ModuleNotReady
+            return result
+        finally:
+            ThreadPoolExecutor.submit = original_submit
+            read_observer.reset(token)
 
     def _on_read(self, computation: BaseDerived):
         try:

@@ -3,6 +3,7 @@ import sys
 from ast import get_docstring, parse
 from collections.abc import Callable, Iterable, MutableMapping, Sequence
 from contextlib import suppress
+from contextvars import ContextVar
 from functools import cached_property
 from importlib.abc import Loader, MetaPathFinder
 from importlib.machinery import ModuleSpec
@@ -17,7 +18,7 @@ from weakref import WeakSet, WeakValueDictionary
 
 from .. import derived_method
 from ..context import Context
-from ..primitives import BaseComputation, BaseDerived, Derived, Signal
+from ..primitives import BaseComputation, BaseDerived, Derived, Signal, _RetryComputation, read_observer
 from ._common import HMR_CONTEXT
 from .fs import add_filter, notify, setup_fs_audithook
 from .hooks import call_post_reload_hooks, call_pre_reload_hooks
@@ -93,6 +94,11 @@ class ReactiveModule(ModuleType):
     @derived_method(context=HMR_CONTEXT)
     def __load(self):
         _failed_loads.add(self.__load)
+        scope = _loading.get()
+        token = None
+        if scope is None or not scope.active:
+            scope = _LoadScope()
+            token = _loading.set(scope)
         try:
             file = self.__file
             ast = parse(file.read_text("utf-8"), str(file))
@@ -110,6 +116,9 @@ class ReactiveModule(ModuleType):
             self.__namespace_proxy.update(self.__namespace)
             _failed_loads.discard(self.__load)
         finally:
+            if token is not None:
+                scope.active = False
+                _loading.reset(token)
             load = self.__load
             assert ismethod(load.fn)  # for type narrowing
             for dep in list(load.dependencies):
@@ -117,10 +126,8 @@ class ReactiveModule(ModuleType):
                     # unsubscribe it because we want invalidation to be fine-grained
                     dep.subscribers.remove(load)
                     load.dependencies.remove(dep)
-            if load in _failed_loads:
-                for computation in load.context.leaf.current_computations:
-                    if callback := getattr(computation, "_on_load_error", None):
-                        callback()
+            if load in _failed_loads and (observer := read_observer.get()) is not None and (callback := getattr(observer, "_on_load_error", None)):
+                callback()
 
     @property
     def load(self):
@@ -155,8 +162,15 @@ class ReactiveModule(ModuleType):
 _failed_loads: WeakSet[Derived] = WeakSet()
 
 
-class ModuleNotReady(BaseException):
+class ModuleNotReady(_RetryComputation):
     pass
+
+
+class _LoadScope:
+    active = True
+
+
+_loading = ContextVar[_LoadScope | None]("source_loading", default=None)
 
 
 def has_failed_load(computation: BaseComputation):
@@ -175,7 +189,8 @@ def has_failed_load(computation: BaseComputation):
 
 
 def ensure_valid_sources(computation: BaseDerived):
-    if has_failed_load(computation) and not any(current in _failed_loads for current in computation.context.leaf.current_computations):
+    scope = _loading.get()
+    if has_failed_load(computation) and not (scope is not None and scope.active):
         raise ModuleNotReady
 
 

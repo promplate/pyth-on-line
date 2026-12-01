@@ -315,6 +315,16 @@ def test_cli_failed_reload_preserves_a_queued_result_until_repair(tmp_path, chan
             """),
             ["FAIL", "FAIL (cached)", "FAIL (cached)", "PASS"],
         ),
+        (
+            "assert False",
+            dedent("""\
+            from hottest._vendored_reactivity.hmr.core import HMR_CONTEXT
+            with HMR_CONTEXT.untrack():
+                from config import value
+                assert value == 1
+            """),
+            ["FAIL", "FAIL (cached)", "FAIL (cached)", "PASS"],
+        ),
     ],
 )
 def test_cli_edited_tests_check_their_current_source_dependencies(tmp_path, before, after, expected):
@@ -355,13 +365,13 @@ def test_cli_edited_tests_check_their_current_source_dependencies(tmp_path, befo
 
 
 @mark.parametrize(
-    ("body", "outcomes", "error"),
+    ("body", "expected", "error"),
     [
-        ("assert config.value == 1", ["FAIL", "PASS"], "ValueError: bad config"),
-        ("raises(ValueError, getattr, config, 'value')", ["PASS", "FAIL"], "DID NOT RAISE"),
+        ("assert config.value == 1", ["PASS", "PASS (cached)", "FAIL", "PASS"], "ValueError: bad config"),
+        ("raises(ValueError, getattr, config, 'value')", ["PASS", "PASS (cached)", "PASS", "FAIL"], "DID NOT RAISE"),
     ],
 )
-def test_cli_retries_a_lazy_load_error_after_equal_source_repair(tmp_path, body, outcomes, error):
+def test_cli_retries_a_lazy_load_error_after_equal_source_repair(tmp_path, body, expected, error):
     (tmp_path / "config.py").write_text("value = 1\n", encoding="utf-8")
     (tmp_path / "test_example.py").write_text("import config\nfrom pytest import raises\ndef test_value(): assert True\n", encoding="utf-8")
     result = run_cli(
@@ -389,8 +399,108 @@ def test_cli_retries_a_lazy_load_error_after_equal_source_repair(tmp_path, body,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     rows = findall(r"^test_example\.test_value (PASS|FAIL) \S+( \(cached\))?$", result.stdout, MULTILINE)
-    assert [outcome + cached for outcome, cached in rows] == ["PASS", "PASS (cached)", *outcomes]
+    assert [outcome + cached for outcome, cached in rows] == expected
     assert error in result.stdout
+
+
+def test_cli_background_reads_do_not_belong_to_a_running_test(tmp_path):
+    (tmp_path / "config.py").write_text("value = 1\n", encoding="utf-8")
+    (tmp_path / "test_example.py").write_text(
+        dedent("""\
+        import config
+        from builtins import begin, done, version
+        def test_value():
+            if version.get():
+                begin.set()
+                assert done.wait(2)
+        """),
+        encoding="utf-8",
+    )
+    result = run_cli(
+        dedent("""\
+        import builtins
+        from pathlib import Path
+        from threading import Event, Thread
+        import watchfiles
+        from watchfiles import Change
+        from hottest.__main__ import main
+        from hottest._vendored_reactivity.hmr.core import HMR_CONTEXT
+        from hottest._vendored_reactivity.hmr.hooks import post_reload
+
+        builtins.begin = begin = Event()
+        builtins.done = done = Event()
+        builtins.version = version = HMR_CONTEXT.signal(0)
+        values = []
+        def read():
+            if not begin.wait(4):
+                return
+            try:
+                from config import value
+                values.append(value)
+            finally:
+                done.set()
+
+        worker = Thread(target=read)
+        worker.start()
+        post_reload(lambda: version.set(1))
+        def watch(*args, **kwargs):
+            config = Path("config.py")
+            config.write_text("value =")
+            yield {(Change.modified, str(config.resolve()))}
+
+        watchfiles.watch = watch
+        main()
+        worker.join(4)
+        assert values == [1]
+        """),
+        tmp_path,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    rows = findall(r"^test_example\.test_value (PASS|FAIL) \S+( \(cached\))?$", result.stdout, MULTILINE)
+    assert [outcome + cached for outcome, cached in rows] == ["PASS", "PASS"]
+
+
+@mark.parametrize("asynchronous", [False, True])
+def test_cli_first_derived_read_retries_after_source_repair(tmp_path, asynchronous):
+    (tmp_path / "config.py").write_text("value = 0\n", encoding="utf-8")
+    prefix, await_ = ("async ", "await ") if asynchronous else ("", "")
+    (tmp_path / "test_example.py").write_text(
+        "import config\n"
+        "from builtins import gate\n"
+        "from hottest._vendored_reactivity.hmr.core import HMR_CONTEXT\n"
+        f"@HMR_CONTEXT.{'async_' if asynchronous else ''}derived\n"
+        f"{prefix}def computed(): return config.value\n"
+        f"{prefix}def test_value(): assert gate.get() and {await_}computed()\n",
+        encoding="utf-8",
+    )
+    result = run_cli(
+        dedent("""\
+        import builtins
+        from pathlib import Path
+        import watchfiles
+        from watchfiles import Change
+        from hottest.__main__ import main
+        from hottest._vendored_reactivity.hmr.core import HMR_CONTEXT
+        from hottest._vendored_reactivity.hmr.hooks import post_reload
+
+        builtins.gate = gate = HMR_CONTEXT.signal(False)
+        post_reload(lambda: gate.set(True))
+        def watch(*args, **kwargs):
+            config = Path("config.py")
+            source = config.read_text()
+            config.write_text("value =")
+            yield {(Change.modified, str(config.resolve()))}
+            config.write_text(source)
+            yield {(Change.modified, str(config.resolve()))}
+
+        watchfiles.watch = watch
+        main()
+        """),
+        tmp_path,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    rows = findall(r"^test_example\.test_value (PASS|FAIL) \S+( \(cached\))?$", result.stdout, MULTILINE)
+    assert [outcome + cached for outcome, cached in rows] == ["FAIL", "FAIL (cached)", "FAIL"]
 
 
 def test_cli_expected_derived_errors_do_not_validate_restored_dependencies(tmp_path):
@@ -448,8 +558,8 @@ def test_cli_expected_derived_errors_do_not_validate_restored_dependencies(tmp_p
     assert [outcome + cached for outcome, cached in rows] == ["PASS", "PASS"]
 
 
-@mark.parametrize(("extra_errors", "message", "cached"), [([], "original failure", True), ([ValueError("genuine failure")], "genuine failure", False)])
-def test_grouped_source_retry_keeps_the_result_and_pending_attempt(runner, capsys, extra_errors, message, cached):
+@mark.parametrize("mixed", [False, True])
+def test_grouped_source_retry_keeps_the_result_and_pending_attempt(runner, capsys, mixed):
     version = HMR_CONTEXT.signal(0)
     ready = False
 
@@ -457,7 +567,8 @@ def test_grouped_source_retry_keeps_the_result_and_pending_attempt(runner, capsy
         if version.get() == 0:
             fail("original failure")
         if not ready:
-            raise BaseExceptionGroup("source", [ModuleNotReady(), *extra_errors])
+            errors = [ModuleNotReady(), ValueError("new failure")] if mixed else [ModuleNotReady()]
+            raise BaseExceptionGroup("source", errors)
 
     runner.add("grouped", attempt)
     runner.run_pending()
@@ -465,8 +576,9 @@ def test_grouped_source_retry_keeps_the_result_and_pending_attempt(runner, capsy
     version.set(1)
     runner.run_pending()
     report = capsys.readouterr().out
-    assert message in report
-    assert bool(search(r"^grouped FAIL .*\(cached\)$", report, MULTILINE)) == cached
+    assert findall(r"^grouped FAIL \S+( \(cached\))?$", report, MULTILINE) == ["" if mixed else " (cached)"]
+    if mixed:
+        assert "ValueError: new failure" in report
     ready = True
     runner.run_pending()
     assert [result.outcome for result in runner.results.values()] == ["PASS"]
