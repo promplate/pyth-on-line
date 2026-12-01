@@ -1,6 +1,6 @@
+import sys
 from inspect import getsourcefile
 from pathlib import Path
-from sys import path
 from typing import override
 
 from . import find_fixtures, find_test_functions, find_test_root, run_test
@@ -32,8 +32,8 @@ def _collect_tests(rootdir: Path):
 class Reloader(SyncReloader):
     def __init__(self):
         rootdir = find_test_root(Path.cwd())
-        if str(rootdir) not in path:
-            path.insert(0, str(rootdir))
+        if str(rootdir) not in sys.path:
+            sys.path.insert(0, str(rootdir))
         super().__init__("")
         self.runner = _collect_tests(rootdir)
 
@@ -57,7 +57,7 @@ class Reloader(SyncReloader):
             call_post_reload_hooks()
             self.runner.report_pending()
             self.start_watching()
-        except KeyboardInterrupt:
+        except* KeyboardInterrupt:
             pass
         finally:
             self.runner.dispose()

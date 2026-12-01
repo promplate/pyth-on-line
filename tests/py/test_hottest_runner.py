@@ -136,6 +136,32 @@ def test_pytest_exit_propagates_even_from_an_xfail_marked_test(runner, capsys):
     assert "already failed" in report
 
 
+def run_cli(script, cwd):
+    packages = Path(__file__).resolve().parents[2] / "packages"
+    env = {**environ, "PYTHONPATH": pathsep.join(str(packages / name) for name in ("hottest", "hmr")), "NO_COLOR": "1"}
+    return run([executable, "-c", script], cwd=cwd, env=env, text=True, capture_output=True, timeout=15)
+
+
+def test_cli_collects_nested_tests_with_a_replaced_import_path(tmp_path):
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_nested.py").write_text("def test_nested(): pass\n", encoding="utf-8")
+    result = run_cli(
+        dedent("""\
+        import sys
+        import watchfiles
+        from hottest.__main__ import main
+
+        sys.path = sys.path.copy()
+        watchfiles.watch = lambda *args, **kwargs: ()
+        main()
+        """),
+        tmp_path,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "test_nested.test_nested PASS" in result.stdout
+
+
 def test_cli_file_change_runs_the_updated_function_between_reload_hooks(tmp_path):
     (tmp_path / "test_example.py").write_text(
         dedent("""\
@@ -164,13 +190,12 @@ def test_cli_file_change_runs_the_updated_function_between_reload_hooks(tmp_path
             file = Path("test_example.py")
             file.write_text(file.read_text().replace("test-old", "test-new"))
             yield {(Change.modified, str(file.resolve()))}
+            raise BaseExceptionGroup("interrupted", [KeyboardInterrupt()])
 
         watchfiles.watch = watch
         run_module("hottest", run_name="__main__")
         print(dumps(events))
         """)
-    packages = Path(__file__).resolve().parents[2] / "packages"
-    env = {**environ, "PYTHONPATH": pathsep.join(str(packages / name) for name in ("hottest", "hmr")), "NO_COLOR": "1"}
-    result = run([executable, "-c", script], cwd=tmp_path, env=env, text=True, capture_output=True, timeout=15)
+    result = run_cli(script, tmp_path)
     assert result.returncode == 0, result.stdout + result.stderr
     assert loads(result.stdout.splitlines()[-1]) == ["pre", "source", "test-new", "post"]
