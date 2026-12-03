@@ -11,7 +11,7 @@ from pytest import Config
 from . import find_fixtures, find_test_root
 from ._vendored_reactivity.hmr.core import ReactiveModule, SyncReloader
 from ._vendored_reactivity.hmr.hooks import call_post_reload_hooks, call_pre_reload_hooks
-from .collect import _find_test_targets
+from .collect import _find_test_files, _find_test_targets
 from .run import _run_test
 from .runner import TestRunner
 
@@ -58,9 +58,9 @@ def _collect_tests(rootdir: Path, config: Config):
     runner = TestRunner()
     try:
         manager = config.pluginmanager
-        for conftest in rootdir.rglob("conftest.py"):
-            if ".venv" not in conftest.parts and "site-packages" not in conftest.parts:
-                manager._loadconftestmodules(conftest, config.option.importmode, config.rootpath, consider_namespace_packages=config.getini("consider_namespace_packages"))  # noqa: SLF001
+        for test_file in _find_test_files(rootdir):
+            if ".venv" not in test_file.parts and "site-packages" not in test_file.parts:
+                manager._loadconftestmodules(test_file, config.option.importmode, config.rootpath, consider_namespace_packages=config.getini("consider_namespace_packages"))  # noqa: SLF001
         for module in manager._conftest_plugins:  # noqa: SLF001
             file = Path(getattr(module, "__file__"))
             if file.is_relative_to(rootdir):

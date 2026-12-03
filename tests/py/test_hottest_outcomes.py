@@ -123,7 +123,10 @@ def test_cli_matches_pytest_and_retains_marked_outcomes(tmp_path):
         """),
         encoding="utf-8",
     )
-    (tmp_path / "pytest.ini").write_text("[pytest]\naddopts = --backend=mock\n", encoding="utf-8")
+    examples = suite / "examples"
+    examples.mkdir()
+    (examples / "conftest.py").write_text("pytest_plugins = []\n", encoding="utf-8")
+    (tmp_path / "pytest.ini").write_text("[pytest]\naddopts = --backend=mock\nnorecursedirs = examples\n", encoding="utf-8")
     (suite / "state.py").write_text("from pytest import StashKey\nready = StashKey[bool]()\nconfigured = set()\n", encoding="utf-8")
     (suite / "conftest.py").write_text(
         "from pytest import fixture\nfrom state import configured, ready\n"
