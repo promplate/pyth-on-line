@@ -209,6 +209,24 @@ def test_cli_cleans_up_yield_fixtures_after_failure(tmp_path):
     assert not (tmp_path / "temporary").exists()
 
 
+def test_discovered_yield_fixture_preserves_its_signature(tmp_path):
+    (tmp_path / "test_example.py").write_text("from pytest import fixture\n@fixture\ndef resource(label, *, suffix='!'):\n    yield label + suffix\n", encoding="utf-8")
+    result = run_cli(
+        dedent("""\
+        from inspect import signature
+        from pathlib import Path
+        from hottest import find_fixtures
+
+        resource = find_fixtures(Path.cwd())["resource"]
+        assert str(signature(resource)) == "(label, *, suffix='!')"
+        with resource("hello", suffix="?") as value:
+            assert value == "hello?"
+        """),
+        tmp_path,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_cli_collects_nested_tests_with_a_replaced_import_path(tmp_path):
     tests = tmp_path / "tests"
     tests.mkdir()

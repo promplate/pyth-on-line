@@ -1,6 +1,6 @@
 from collections.abc import Callable
 from contextlib import ExitStack, closing, contextmanager
-from functools import partial
+from functools import wraps
 from importlib import import_module
 from inspect import isgeneratorfunction, unwrap
 from pathlib import Path
@@ -30,11 +30,17 @@ def monkeypatch():
 builtin_fixtures = {"monkeypatch": monkeypatch, "recwarn": recwarn}
 
 
-@contextmanager
-def _yield_fixture(factory):
-    # Pytest resumes the generator normally even when the test raises.
-    with closing(ExitStack()) as teardown:
-        yield teardown.enter_context(factory())
+def _yield_fixture(function):
+    factory = contextmanager(function)
+
+    @wraps(function)
+    @contextmanager
+    def fixture(*args, **kwargs):
+        # Pytest resumes the generator normally even when the test raises.
+        with closing(ExitStack()) as teardown:
+            yield teardown.enter_context(factory(*args, **kwargs))
+
+    return fixture
 
 
 def find_fixtures(path: Path) -> dict[str, Callable[[], Any]]:
@@ -53,7 +59,7 @@ def find_fixtures(path: Path) -> dict[str, Callable[[], Any]]:
             if hasattr(obj, "_fixture_function_marker"):  # @pytest.fixture marker
                 function = unwrap(obj)
                 if isgeneratorfunction(function):
-                    function = partial(_yield_fixture, contextmanager(function))
+                    function = _yield_fixture(function)
                 fixtures[name] = function
 
     return builtin_fixtures | fixtures
