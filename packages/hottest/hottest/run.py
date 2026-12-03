@@ -2,10 +2,10 @@ import os
 import platform
 import sys
 from asyncio import iscoroutine, run
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
-from inspect import Signature, signature
+from inspect import Signature, isgeneratorfunction, signature, unwrap
 from itertools import chain
 from typing import Any, Literal
 
@@ -16,31 +16,38 @@ from pytest import Config, Mark, exit, fail, skip, xfail
 def _call_test(func: Callable[..., Any], fixtures: dict[str, Callable[[], Any]], sig: Signature, stages: list[BaseException | None] | None = None):
     kwargs = {}
 
-    def finalize(exit_fixture, fixture):
-        try:
-            exit_fixture(fixture, None, None, None)
-        except BaseException as exc:
-            if stages is not None:
-                stages.append(exc)
+    def enter_fixture(stack, fixture, independent):
+        exit_fixture = type(fixture).__exit__
+
+        def finalize(exc_type, exc, traceback):
+            try:
+                return exit_fixture(fixture, None, None, None) if independent else exit_fixture(fixture, exc_type, exc, traceback)
+            except BaseException as error:
+                if stages is not None:
+                    stages.append(error)
+                raise
+
+        value = type(fixture).__enter__(fixture)
+        stack.push(finalize)
+        return value
 
     with ExitStack() as stack:
         try:
             for param in sig.parameters.values():
                 if param.name in fixtures and param.default is param.empty:
-                    fixture = kwargs[param.name] = fixtures[param.name]()
+                    factory = fixtures[param.name]
+                    fixture = kwargs[param.name] = factory()
                     if hasattr(fixture, "__enter__") and hasattr(fixture, "__exit__"):
                         if stages is None:
                             kwargs[param.name] = stack.enter_context(fixture)
                         else:
-                            exit_fixture = type(fixture).__exit__
-                            kwargs[param.name] = type(fixture).__enter__(fixture)
-                            stack.callback(finalize, exit_fixture, fixture)
+                            kwargs[param.name] = enter_fixture(stack, fixture, isgeneratorfunction(unwrap(factory)))
             ret = func(**kwargs)
             ret = run(ret) if iscoroutine(ret) else ret
         except BaseException as exc:
-            if stages is None:
-                raise
-            stages.append(exc)
+            if stages is not None:
+                stages.append(exc)
+            raise
         else:
             if stages is not None:
                 stages.append(None)
@@ -79,7 +86,7 @@ class _MarkedOutcome:
         return "XPASS"
 
 
-def _xfail_mark(func: Callable[..., Any], marks: tuple[Mark, ...], config: Config | None):
+def _xfail_mark(func: Callable[..., Any], marks: tuple[Mark, ...], config: Config | None, namespace_hook: Callable[..., Any] | None):
     for mark in marks:
         if mark.name != "xfail":
             continue
@@ -89,7 +96,14 @@ def _xfail_mark(func: Callable[..., Any], marks: tuple[Mark, ...], config: Confi
             return mark, reason or ""
         for condition in conditions:
             if isinstance(condition, str):
-                if eval(condition, {"os": os, "sys": sys, "platform": platform, "config": config, **getattr(func, "__globals__", {})}):
+                namespace = {"os": os, "sys": sys, "platform": platform, "config": config}
+                if namespace_hook is not None:
+                    for extra in reversed(namespace_hook(config=config)):
+                        if not isinstance(extra, Mapping):
+                            raise ValueError(f"pytest_markeval_namespace() needs to return a dict, got {extra!r}")  # noqa: TRY003, TRY004
+                        namespace.update(extra)
+                namespace.update(getattr(func, "__globals__", {}))
+                if eval(condition, namespace):
                     return mark, reason if reason is not None else f"condition: {condition}"
             elif reason is None:
                 fail("xfail requires reason=STRING for boolean conditions", pytrace=False)
@@ -116,9 +130,11 @@ def _matches_xfail(mark: Mark, exc: BaseException):
     return isinstance(expected, (RaisesExc, RaisesGroup)) and expected.matches(exc)
 
 
-def _run_test(func: Callable[..., Any], fixtures: dict[str, Callable[[], Any]], *parents: object, config: Config | None = None):
+def _run_test(func: Callable[..., Any], fixtures: dict[str, Callable[[], Any]], *parents: object, config: Config | None = None, namespace_hook: Callable[..., Any] | None = None):
     marks = tuple(chain.from_iterable(map(get_unpacked_marks, (func, *parents))))
-    mark, reason = _xfail_mark(func, marks, config)
+    if namespace_hook is None and config is not None:
+        namespace_hook = config.hook.pytest_markeval_namespace
+    mark, reason = _xfail_mark(func, marks, config, namespace_hook)
     runxfail = config is not None and config.option.runxfail
     if mark and not runxfail and not mark.kwargs.get("run", True):
         return _MarkedOutcome(xfail.Exception(f"[NOTRUN] {reason}"))
@@ -128,7 +144,7 @@ def _run_test(func: Callable[..., Any], fixtures: dict[str, Callable[[], Any]], 
     def call(**kwargs):
         nonlocal mark, reason, not_run
         if mark is None:
-            mark, reason = _xfail_mark(func, marks, config)
+            mark, reason = _xfail_mark(func, marks, config, namespace_hook)
         if mark and not runxfail and not mark.kwargs.get("run", True):
             not_run = xfail.Exception(f"[NOTRUN] {reason}")
             raise not_run
@@ -138,11 +154,15 @@ def _run_test(func: Callable[..., Any], fixtures: dict[str, Callable[[], Any]], 
                 run(ret)
         finally:
             if mark is None:
-                mark, reason = _xfail_mark(func, marks, config)
+                mark, reason = _xfail_mark(func, marks, config, namespace_hook)
 
     sig = signature(func)
     stages: list[BaseException | None] = []
-    _call_test(call, fixtures, sig, stages)
+    try:
+        _call_test(call, fixtures, sig, stages)
+    except BaseException as exc:
+        if not stages or stages[-1] is not exc:
+            stages.append(exc)
     if runxfail:
         mark = None
         stages = [fail.Exception(exc.msg, pytrace=exc.pytrace).with_traceback(exc.__traceback__) if isinstance(exc, xfail.Exception) else exc for exc in stages]

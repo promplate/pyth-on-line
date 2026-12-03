@@ -4,7 +4,6 @@ from types import ModuleType
 from typing import override
 
 from _pytest.config import get_config
-from _pytest.skipping import pytest_configure as configure_skipping
 from pytest import Config
 
 from . import find_fixtures, find_test_root
@@ -28,9 +27,10 @@ def _read_pytest_config(rootdir: Path):
 
     config.pluginmanager.register = register_plugin
     try:
-        config.parse([str(rootdir), "--assert=plain"])
-    finally:
+        config.parse([str(rootdir), "--assert=plain", "--import-mode=importlib"])
+    except BaseException:
         config._ensure_unconfigure()  # noqa: SLF001
+        raise
     return config
 
 
@@ -38,15 +38,22 @@ def _collect_tests(rootdir: Path, config: Config):
     runner = TestRunner()
     try:
         fixtures = find_fixtures(rootdir)
+        manager = config.pluginmanager
 
         for module, name, method_name in _find_test_targets(rootdir):
+            test_path = Path(getattr(module, "__file__"))
+            manager._loadconftestmodules(test_path, config.option.importmode, config.rootpath, consider_namespace_packages=config.getini("consider_namespace_packages"))  # noqa: SLF001
 
-            def _(module=module, name=name, method_name=method_name):
+            def _(module=module, name=name, method_name=method_name, test_path=test_path):
                 assert isinstance(module, ReactiveModule)
+                namespace_hook = manager.subset_hook_caller(
+                    "pytest_markeval_namespace",
+                    remove_plugins=[plugin for name, plugin in manager.list_name_plugin() if Path(name).name == "conftest.py" and Path(name).parent not in test_path.parents],
+                )
                 func = getattr(module, name)
                 if method_name is not None:
-                    return _run_test(getattr(func(), method_name), fixtures, func, module, config=config)
-                return _run_test(func, fixtures, module, config=config)
+                    return _run_test(getattr(func(), method_name), fixtures, func, module, config=config, namespace_hook=namespace_hook)
+                return _run_test(func, fixtures, module, config=config, namespace_hook=namespace_hook)
 
             test_name = name if method_name is None else f"{name}.{method_name}"
             runner.add(f"{module.__name__}.{test_name}", _)
@@ -65,8 +72,7 @@ class Reloader(SyncReloader):
         super().__init__("")
         self.config = _read_pytest_config(rootdir)
         try:
-            if self.config.option.runxfail:
-                configure_skipping(self.config)
+            self.config._do_configure()  # noqa: SLF001
             self.runner = _collect_tests(rootdir, self.config)
         except BaseException:
             self.config._ensure_unconfigure()  # noqa: SLF001

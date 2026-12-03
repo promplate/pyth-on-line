@@ -2,11 +2,13 @@ from concurrent.futures import ThreadPoolExecutor
 from os import environ, pathsep
 from pathlib import Path
 from re import MULTILINE, findall
+from sqlite3 import connect
 from subprocess import run
 from sys import executable
 from textwrap import dedent, indent
 
 from hottest import run_test
+from hottest.run import _run_test
 from pytest import exit, fail, mark, raises, skip, xfail
 from test_hottest_runner import run_cli
 
@@ -54,10 +56,27 @@ def test_run_test_preserves_public_returns_and_exceptions(asynchronous, value, m
         assert call() is (None if expected == "none" else value)
 
 
+@mark.parametrize("execute", [run_test, _run_test])
+def test_returned_context_manager_rolls_back_failed_test(execute):
+    connection = connect(":memory:")
+    try:
+        connection.execute("CREATE TABLE sample (value)")
+
+        def body(connection):
+            connection.execute("INSERT INTO sample VALUES (1)")
+            raise ValueError("body failure")  # noqa: TRY003
+
+        with raises(ValueError, match="body failure"):
+            execute(body, {"connection": lambda: connection})
+        assert connection.execute("SELECT COUNT(*) FROM sample").fetchone() == (0,)
+    finally:
+        connection.close()
+
+
 def test_cli_matches_pytest_and_retains_marked_outcomes(tmp_path):
     cases = [
         ("passed", "", "from other import value\nassert value >= 0"),
-        ("matched", "@mark.xfail(\"config.getoption('backend') == 'mock'\", raises=ValueError, reason='expected')", "if broken: raise ValueError('expected')"),
+        ("matched", "@mark.xfail(\"broken_backend and config.getoption('backend') == 'mock'\", raises=ValueError, reason='expected')", "if broken: raise ValueError('expected')"),
         ("unexpected_pass", "@mark.xfail", "pass"),
         ("wrong_exception", "@mark.xfail(raises=ValueError)", "raise TypeError('unexpected')"),
         ("ordinary_failure", "", "assert False, 'ordinary failure'"),
@@ -67,16 +86,20 @@ def test_cli_matches_pytest_and_retains_marked_outcomes(tmp_path):
         ("pytest_failure", "@mark.xfail(raises=None)", "fail('expected')"),
         ("explicit", "@mark.xfail(raises=ValueError)", "xfail('explicit')"),
         ("tuple", "@mark.xfail(raises=(ValueError, TypeError))", "raise TypeError('expected')"),
-        ("string_condition", "@mark.xfail('sys.version_info >= (3, 12)')", "assert False"),
+        ("string_condition", "@mark.xfail('sys.version_info >= (3, 12) and not function_override')", "assert False"),
         ("missing_reason", "@mark.xfail(True)", "assert False"),
         ("matcher", "@mark.xfail(raises=RaisesExc(ValueError, match='expected'))", "raise ValueError('expected')"),
         ("group", "@mark.xfail(raises=RaisesGroup(ValueError))", "raise ExceptionGroup('group', [ValueError()])"),
         ("grouped_fail", "@mark.xfail", "raise BaseExceptionGroup('group', [fail.Exception('expected')])"),
     ]
-    source = "from pytest import RaisesExc, RaisesGroup, fail, mark, xfail\n"
+    source = "from pytest import RaisesExc, RaisesGroup, fail, mark, xfail\nfunction_override = False\n"
     source += "\n\n".join(f"{decorator}\ndef test_{name}({'broken' if name == 'matched' else ''}):\n{indent(body, '    ')}" for name, decorator, body in cases)
     (tmp_path / "test_sample.py").write_text(source, encoding="utf-8")
-    (tmp_path / "test_marks.py").write_text(
+    child = tmp_path / "test_child" / "test_deep"
+    child.mkdir(parents=True)
+    for directory in (child.parent, child):
+        (directory / "conftest.py").write_text("def pytest_markeval_namespace(): return {'broken_backend': False}\n", encoding="utf-8")
+    (child / "test_marks.py").write_text(
         dedent("""\
         from pytest import mark
         pytestmark = mark.xfail(run=False)
@@ -84,24 +107,28 @@ def test_cli_matches_pytest_and_retains_marked_outcomes(tmp_path):
         @mark.xfail(strict=True, reason='class')
         class TestMarks:
             def test_class(self): pass
-            @mark.xfail(strict=False)
+            @mark.xfail('not broken_backend', strict=False)
             def test_method(self): pass
         """),
         encoding="utf-8",
     )
     (tmp_path / "pytest.ini").write_text("[pytest]\naddopts = --backend=mock\n", encoding="utf-8")
     (tmp_path / "conftest.py").write_text(
-        "from pytest import fixture\ndef pytest_addoption(parser): parser.addoption('--backend')\nenabled = True\n@fixture\ndef broken():\n    from conftest import enabled\n    return enabled\n",
+        "from pytest import StashKey, fixture\nready = StashKey[bool]()\n"
+        "def pytest_addoption(parser): parser.addoption('--backend')\n"
+        "def pytest_configure(config): config.stash[ready] = True\n"
+        "def pytest_markeval_namespace(config): return {'broken_backend': config.stash[ready], 'function_override': True}\n"
+        "enabled = True\n@fixture\ndef broken():\n    from conftest import enabled\n    return enabled\n",
         encoding="utf-8",
     )
     (tmp_path / "other.py").write_text("value = 0\n", encoding="utf-8")
     packages = Path(__file__).resolve().parents[2] / "packages"
     env = {**environ, "PYTHONPATH": pathsep.join(str(packages / name) for name in ("hottest", "hmr")), "NO_COLOR": "1", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
-    reference = run([executable, "-m", "pytest", "-q", "-rA", "--color=no"], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=15)
+    reference = run([executable, "-m", "pytest", "-q", "-rA", "--color=no", "--import-mode=importlib"], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=15)
     assert reference.returncode == 1, reference.stdout + reference.stderr
     reference_outcomes = {
         name.replace("::", "."): {"PASSED": "PASS", "FAILED": "FAIL", "ERROR": "FAIL"}.get(outcome, outcome)
-        for outcome, name in findall(r"^(PASSED|FAILED|ERROR|XFAIL|XPASS) test_\w+\.py::((?:\w+::)?test_\w+)", reference.stdout, MULTILINE)
+        for outcome, name in findall(r"^(PASSED|FAILED|ERROR|XFAIL|XPASS) (?:test_\w+/)*test_\w+\.py::((?:\w+::)?test_\w+)", reference.stdout, MULTILINE)
     }
     script = dedent("""\
         from pathlib import Path
@@ -121,9 +148,9 @@ def test_cli_matches_pytest_and_retains_marked_outcomes(tmp_path):
     result = run([executable, "-c", script], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stdout + result.stderr
     frames = result.stdout.split("Last completed test results:")[1:]
-    outcomes = [dict(findall(r"^test_\w+\.([\w.]+) (PASS|FAIL|XFAIL|XPASS) ", frame, MULTILINE)) for frame in frames]
+    outcomes = [dict(findall(r"^(?:test_\w+\.)+([\w.]+) (PASS|FAIL|XFAIL|XPASS) ", frame, MULTILINE)) for frame in frames]
     assert outcomes == [reference_outcomes, reference_outcomes, reference_outcomes | {"test_matched": "XPASS"}]
-    cached = [set(findall(r"^test_\w+\.([\w.]+) \w+ .* \(cached\)$", frame, MULTILINE)) for frame in frames]
+    cached = [set(findall(r"^(?:test_\w+\.)+([\w.]+) \w+ .* \(cached\)$", frame, MULTILINE)) for frame in frames]
     assert cached == [set(), reference_outcomes.keys() - {"test_passed"}, reference_outcomes.keys() - {"test_matched"}]
     for frame, xfailed, xpassed in zip(frames, (10, 10, 9), (2, 2, 3), strict=True):
         assert f"1 passed, 6 failed, {xfailed} xfailed, {xpassed} xpassed;" in frame
