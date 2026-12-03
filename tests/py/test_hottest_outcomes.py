@@ -181,6 +181,8 @@ def test_cli_uses_pytest_xfail_config(tmp_path, filename, settings):
         def test_strict(): pass
         @mark.xfail("config.getini('xfail_strict') is not None and not config.getoption('--runxfail')")
         def test_condition(): assert False
+        @mark.xfail("config.getoption('verbose') < 5 and config.getini('python_files')")
+        def test_builtin_options(): assert False
         """),
         encoding="utf-8",
     )

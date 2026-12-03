@@ -2,7 +2,7 @@ import sys
 from pathlib import Path
 from typing import override
 
-from pytest import Config, PytestPluginManager
+from _pytest.config import get_config
 
 from . import find_fixtures, find_test_root
 from ._vendored_reactivity.hmr.core import ReactiveModule, SyncReloader
@@ -13,10 +13,7 @@ from .runner import TestRunner
 
 
 def _read_pytest_config(rootdir: Path):
-    manager = PytestPluginManager()
-    config = Config(manager)
-    for name in ("main", "helpconfig", "skipping"):
-        manager.import_plugin(name)
+    config = get_config()
     config.option.disable_plugin_autoload = True
     config.option.noconftest = True
     try:
