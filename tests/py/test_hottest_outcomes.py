@@ -57,7 +57,7 @@ def test_run_test_preserves_public_returns_and_exceptions(asynchronous, value, m
 def test_cli_matches_pytest_and_retains_marked_outcomes(tmp_path):
     cases = [
         ("passed", "", "from other import value\nassert value >= 0"),
-        ("matched", "@mark.xfail(raises=ValueError, reason='expected')", "from config import broken\nif broken: raise ValueError('expected')"),
+        ("matched", "@mark.xfail(\"config.getoption('backend') == 'mock'\", raises=ValueError, reason='expected')", "if broken: raise ValueError('expected')"),
         ("unexpected_pass", "@mark.xfail", "pass"),
         ("wrong_exception", "@mark.xfail(raises=ValueError)", "raise TypeError('unexpected')"),
         ("ordinary_failure", "", "assert False, 'ordinary failure'"),
@@ -74,7 +74,7 @@ def test_cli_matches_pytest_and_retains_marked_outcomes(tmp_path):
         ("grouped_fail", "@mark.xfail", "raise BaseExceptionGroup('group', [fail.Exception('expected')])"),
     ]
     source = "from pytest import RaisesExc, RaisesGroup, fail, mark, xfail\n"
-    source += "\n\n".join(f"{decorator}\ndef test_{name}():\n{indent(body, '    ')}" for name, decorator, body in cases)
+    source += "\n\n".join(f"{decorator}\ndef test_{name}({'broken' if name == 'matched' else ''}):\n{indent(body, '    ')}" for name, decorator, body in cases)
     (tmp_path / "test_sample.py").write_text(source, encoding="utf-8")
     (tmp_path / "test_marks.py").write_text(
         dedent("""\
@@ -89,7 +89,11 @@ def test_cli_matches_pytest_and_retains_marked_outcomes(tmp_path):
         """),
         encoding="utf-8",
     )
-    (tmp_path / "config.py").write_text("broken = True\n", encoding="utf-8")
+    (tmp_path / "pytest.ini").write_text("[pytest]\naddopts = --backend=mock\n", encoding="utf-8")
+    (tmp_path / "conftest.py").write_text(
+        "from pytest import fixture\ndef pytest_addoption(parser): parser.addoption('--backend')\nenabled = True\n@fixture\ndef broken():\n    from conftest import enabled\n    return enabled\n",
+        encoding="utf-8",
+    )
     (tmp_path / "other.py").write_text("value = 0\n", encoding="utf-8")
     packages = Path(__file__).resolve().parents[2] / "packages"
     env = {**environ, "PYTHONPATH": pathsep.join(str(packages / name) for name in ("hottest", "hmr")), "NO_COLOR": "1", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
@@ -106,7 +110,7 @@ def test_cli_matches_pytest_and_retains_marked_outcomes(tmp_path):
         from hottest.__main__ import main
 
         def watch(*args, **kwargs):
-            for filename, source in (("other.py", "value = 1\\n"), ("config.py", "broken = False\\n")):
+            for filename, source in (("other.py", "value = 1\\n"), ("conftest.py", Path("conftest.py").read_text().replace("enabled = True", "enabled = False"))):
                 file = Path(filename).resolve()
                 file.write_text(source, encoding="utf-8")
                 yield {(Change.modified, str(file))}
@@ -126,21 +130,27 @@ def test_cli_matches_pytest_and_retains_marked_outcomes(tmp_path):
 
 
 @mark.parametrize(
-    ("body", "teardown", "marker", "expected", "detail"),
+    ("setup", "body", "teardown", "marker", "expected", "detail"),
     [
-        ("raise TypeError('body failure')", "fail('teardown failure')", "raises=fail.Exception", "FAIL", "TypeError: body failure"),
-        ("raise ValueError('body failure')", "raise ValueError('teardown failure')", "raises=ValueError", "XFAIL", ""),
-        ("pass", "raise ValueError('teardown failure')", "raises=ValueError, strict=True, reason='must fail'", "FAIL", "[XPASS(strict)] must fail"),
-        ("pass", ("fail('expected')", "raise TypeError('unexpected')"), "raises=fail.Exception", "FAIL", "TypeError: unexpected"),
-        ("pass", ("raise ValueError('first')", "raise ValueError('second')"), "raises=ValueError", "FAIL", "ExceptionGroup"),
-        ("pass", ("raise ValueError('first')", "raise ValueError('second')"), "raises=RaisesGroup(ValueError, ValueError)", "XFAIL", ""),
+        ("pass", "raise TypeError('body failure')", "fail('teardown failure')", "raises=fail.Exception", "FAIL", "TypeError: body failure"),
+        ("pass", "raise ValueError('body failure')", "raise ValueError('teardown failure')", "raises=ValueError", "XFAIL", ""),
+        ("pass", "pass", "raise ValueError('teardown failure')", "raises=ValueError, strict=True, reason='must fail'", "FAIL", "[XPASS(strict)] must fail"),
+        ("pass", "pass", ("fail('expected')", "raise TypeError('unexpected')"), "raises=fail.Exception", "FAIL", "TypeError: unexpected"),
+        ("pass", "pass", ("raise ValueError('first')", "raise ValueError('second')"), "raises=ValueError", "FAIL", "ExceptionGroup"),
+        ("pass", "pass", ("raise ValueError('first')", "raise ValueError('second')"), "raises=RaisesGroup(ValueError, ValueError)", "XFAIL", ""),
+        ("pass", "pass", ("raise shared", "raise shared"), "raises=ValueError", "FAIL", "ExceptionGroup"),
+        ("pass", "pass", ("raise shared", "raise shared"), "raises=RaisesGroup(ValueError, ValueError)", "XFAIL", ""),
+        ("enabled.append(True)", "raise KeyboardInterrupt('must not run')", "pass", "'bool(enabled)', run=False", "XFAIL", "[NOTRUN]"),
+        ("pass", "enabled.append(True); raise ValueError('expected')", "pass", "'bool(enabled)', run=False", "XFAIL", ""),
+        ("pass", "enabled.append(True)", "pass", "'bool(enabled)', strict=True", "FAIL", "[XPASS(strict)]"),
+        ("pass", "pass", "enabled.append(True); raise ValueError('teardown failure')", "'bool(enabled)'", "FAIL", "ValueError: teardown failure"),
     ],
 )
-def test_cli_teardown_preserves_call_outcome(tmp_path, body, teardown, marker, expected, detail):
+def test_cli_teardown_preserves_call_outcome(tmp_path, setup, body, teardown, marker, expected, detail):
     teardowns = (teardown,) if isinstance(teardown, str) else teardown
-    source = "from pytest import RaisesGroup, fail, fixture, mark\n"
+    source = "from pytest import RaisesGroup, fail, fixture, mark\nenabled = []\nshared = ValueError('shared')\n"
     for index, cleanup in enumerate(teardowns):
-        source += f"@fixture\ndef cleanup{index}():\n    try:\n        yield\n    finally:\n        {cleanup}\n"
+        source += f"@fixture\ndef cleanup{index}():\n    {setup}\n    try:\n        yield\n    finally:\n        {cleanup}\n"
     (tmp_path / "test_phases.py").write_text(
         source + f"@mark.xfail({marker})\ndef test_call({', '.join(f'cleanup{i}' for i in range(len(teardowns)))}):\n    {body}\n",
         encoding="utf-8",

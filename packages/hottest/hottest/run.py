@@ -16,9 +16,12 @@ from pytest import Config, Mark, exit, fail, skip, xfail
 def _call_test(func: Callable[..., Any], fixtures: dict[str, Callable[[], Any]], sig: Signature, stages: list[BaseException | None] | None = None):
     kwargs = {}
 
-    def record_exception(_exc_type, exc, _traceback):
-        if stages is not None and exc is not None and stages[-1] is not exc:
-            stages.append(exc)
+    def finalize(exit_fixture, fixture):
+        try:
+            exit_fixture(fixture, None, None, None)
+        except BaseException as exc:
+            if stages is not None:
+                stages.append(exc)
 
     with ExitStack() as stack:
         try:
@@ -26,15 +29,18 @@ def _call_test(func: Callable[..., Any], fixtures: dict[str, Callable[[], Any]],
                 if param.name in fixtures and param.default is param.empty:
                     fixture = kwargs[param.name] = fixtures[param.name]()
                     if hasattr(fixture, "__enter__") and hasattr(fixture, "__exit__"):
-                        if stages is not None:
-                            stack.push(record_exception)
-                        kwargs[param.name] = stack.enter_context(fixture)
+                        if stages is None:
+                            kwargs[param.name] = stack.enter_context(fixture)
+                        else:
+                            exit_fixture = type(fixture).__exit__
+                            kwargs[param.name] = type(fixture).__enter__(fixture)
+                            stack.callback(finalize, exit_fixture, fixture)
             ret = func(**kwargs)
             ret = run(ret) if iscoroutine(ret) else ret
         except BaseException as exc:
-            if stages is not None:
-                stages.append(exc)
-            raise
+            if stages is None:
+                raise
+            stages.append(exc)
         else:
             if stages is not None:
                 stages.append(None)
@@ -73,8 +79,8 @@ class _MarkedOutcome:
         return "XPASS"
 
 
-def _xfail_mark(func: Callable[..., Any], parents: tuple[object, ...], config: Config | None):
-    for mark in chain.from_iterable(map(get_unpacked_marks, (func, *parents))):
+def _xfail_mark(func: Callable[..., Any], marks: tuple[Mark, ...], config: Config | None):
+    for mark in marks:
         if mark.name != "xfail":
             continue
         conditions = (mark.kwargs["condition"],) if "condition" in mark.kwargs else mark.args
@@ -111,21 +117,34 @@ def _matches_xfail(mark: Mark, exc: BaseException):
 
 
 def _run_test(func: Callable[..., Any], fixtures: dict[str, Callable[[], Any]], *parents: object, config: Config | None = None):
-    mark, reason = _xfail_mark(func, parents, config)
+    marks = tuple(chain.from_iterable(map(get_unpacked_marks, (func, *parents))))
+    mark, reason = _xfail_mark(func, marks, config)
     runxfail = config is not None and config.option.runxfail
-    if runxfail:
-        mark = None
-    if mark and not mark.kwargs.get("run", True):
+    if mark and not runxfail and not mark.kwargs.get("run", True):
         return _MarkedOutcome(xfail.Exception(f"[NOTRUN] {reason}"))
+
+    not_run = None
+
+    def call(**kwargs):
+        nonlocal mark, reason, not_run
+        if mark is None:
+            mark, reason = _xfail_mark(func, marks, config)
+        if mark and not runxfail and not mark.kwargs.get("run", True):
+            not_run = xfail.Exception(f"[NOTRUN] {reason}")
+            raise not_run
+        try:
+            ret = func(**kwargs)
+            if iscoroutine(ret):
+                run(ret)
+        finally:
+            if mark is None:
+                mark, reason = _xfail_mark(func, marks, config)
 
     sig = signature(func)
     stages: list[BaseException | None] = []
-    try:
-        _call_test(func, fixtures, sig, stages)
-    except BaseException as exc:
-        if not stages or stages[-1] is not exc:
-            stages.append(exc)
+    _call_test(call, fixtures, sig, stages)
     if runxfail:
+        mark = None
         stages = [fail.Exception(exc.msg, pytrace=exc.pytrace).with_traceback(exc.__traceback__) if isinstance(exc, xfail.Exception) else exc for exc in stages]
     if len(stages) > 2:
         stages[1:] = [BaseExceptionGroup("fixture teardown failures", [exc for exc in stages[1:] if exc is not None])]
@@ -146,6 +165,8 @@ def _run_test(func: Callable[..., Any], fixtures: dict[str, Callable[[], Any]], 
         if stages[0] is None and strict:
             return _MarkedOutcome(fail.Exception(f"[XPASS(strict)] {reason}", pytrace=False))
     if errors:
+        if errors[0] is not_run:
+            return _MarkedOutcome(not_run)
         raise errors[0]
     if any(exc is not None for exc in stages):
         return _MarkedOutcome(xfail.Exception(reason))

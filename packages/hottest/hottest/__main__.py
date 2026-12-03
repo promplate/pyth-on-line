@@ -1,5 +1,6 @@
 import sys
 from pathlib import Path
+from types import ModuleType
 from typing import override
 
 from _pytest.config import get_config
@@ -16,9 +17,18 @@ from .runner import TestRunner
 
 def _read_pytest_config(rootdir: Path):
     config = get_config()
-    config.option.noconftest = True
+    register = config.pluginmanager.register
+
+    def register_plugin(plugin: object, name: str | None = None):
+        if isinstance(plugin, ReactiveModule):
+            snapshot = ModuleType(plugin.__name__)
+            snapshot.__dict__.update(plugin.__dict__)
+            plugin = snapshot
+        return register(plugin, name)
+
+    config.pluginmanager.register = register_plugin
     try:
-        config.parse([str(rootdir)])
+        config.parse([str(rootdir), "--assert=plain"])
     finally:
         config._ensure_unconfigure()  # noqa: SLF001
     return config
