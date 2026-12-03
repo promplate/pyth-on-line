@@ -11,7 +11,7 @@ from termcolor import colored
 from ._context import install_context
 from ._vendored_reactivity.hmr.core import HMR_CONTEXT, ModuleNotReady, ensure_valid_sources
 from ._vendored_reactivity.primitives import BaseDerived, Effect, read_observer
-from .run import _Outcome
+from .run import _MarkedOutcome
 
 
 @dataclass(frozen=True)
@@ -95,7 +95,8 @@ class TestRunner:
                 self.pending.remove(test)
                 start = perf_counter()
                 try:
-                    outcome = test.execute()
+                    returned = test.execute()
+                    outcome = returned.report() if isinstance(returned, _MarkedOutcome) else "PASS"
                 except ModuleNotReady:
                     self.pending.add(test)
                     continue
@@ -117,7 +118,7 @@ class TestRunner:
                     outcome = "SKIP" if isinstance(exc, skip.Exception) else "XFAIL" if isinstance(exc, xfail.Exception) else "FAIL"
                     result = TestResult(outcome, perf_counter() - start, TracebackException.from_exception(exc))
                 else:
-                    result = TestResult("XPASS" if outcome is _Outcome.XPASS else "PASS", perf_counter() - start)
+                    result = TestResult(outcome, perf_counter() - start)
                 if test.attempt.retry_source or test.attempt.blocked:
                     self.pending.add(test)
                 self.results[test] = result

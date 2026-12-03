@@ -630,3 +630,35 @@ def test_grouped_source_retry_keeps_the_result_and_pending_attempt(runner, capsy
     ready = True
     runner.run_pending()
     assert [result.outcome for result in runner.results.values()] == ["PASS"]
+
+
+@mark.parametrize(("initial", "after_read", "expected"), [("pass", "assert False", ["FAIL", "FAIL (cached)", "XFAIL"]), ("assert False", "pass", ["XFAIL", "XFAIL (cached)", "FAIL"])])
+def test_blocked_read_preserves_the_last_marked_outcome(tmp_path, initial, after_read, expected):
+    (tmp_path / "config.py").write_text("value = 1\n", encoding="utf-8")
+    test_source = "import config\nfrom pytest import mark\n@mark.xfail(strict=True)\ndef test_value():\n"
+    (tmp_path / "test_example.py").write_text(test_source + indent(initial, "    "), encoding="utf-8")
+    edited = test_source + indent("try:\n    config.value\nexcept BaseException:\n    pass\n" + after_read, "    ")
+    result = run_cli(
+        dedent("""\
+        from pathlib import Path
+        import watchfiles
+        from watchfiles import Change
+        from hottest.__main__ import main
+
+        def watch(*args, **kwargs):
+            config = Path('config.py').resolve()
+            test = Path('test_example.py').resolve()
+            config.write_text('value =')
+            test.write_text(EDITED)
+            yield {(Change.modified, str(file)) for file in (config, test)}
+            config.write_text('value = 2')
+            yield {(Change.modified, str(config))}
+
+        watchfiles.watch = watch
+        main()
+        """).replace("EDITED", repr(edited)),
+        tmp_path,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    rows = findall(r"^test_example\.test_value (FAIL|XFAIL) \S+( \(cached\))?$", result.stdout, MULTILINE)
+    assert [outcome + cached for outcome, cached in rows] == expected

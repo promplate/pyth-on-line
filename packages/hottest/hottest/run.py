@@ -4,11 +4,13 @@ import sys
 from asyncio import iscoroutine, run
 from collections.abc import Callable
 from contextlib import ExitStack
-from enum import StrEnum
+from dataclasses import dataclass
 from inspect import Signature, signature
-from typing import Any
+from itertools import chain
+from typing import Any, Literal
 
-from pytest import Mark, exit, fail, xfail
+from _pytest.mark.structures import get_unpacked_marks
+from pytest import Mark, exit, fail, skip, xfail
 
 
 def _call_test(func: Callable[..., Any], fixtures: dict[str, Callable[[], Any]], sig: Signature):
@@ -44,43 +46,66 @@ def run_test(func: Callable[..., Any], fixtures: dict[str, Callable[[], Any]]):
             raise
 
 
-class _Outcome(StrEnum):
-    PASS = "PASS"
-    XPASS = "XPASS"
+@dataclass(frozen=True)
+class _MarkedOutcome:
+    """An active xfail marker produced XPASS or the given pytest outcome."""
+
+    error: BaseException | None = None
+
+    def report(self) -> Literal["XPASS"]:
+        if self.error is not None:
+            raise self.error
+        return "XPASS"
 
 
-def _xfail_mark(func: Callable[..., Any]):
-    marks: list[Mark] = getattr(func, "pytestmark", [])
-    for mark in marks:
+def _xfail_mark(func: Callable[..., Any], parents: tuple[object, ...]):
+    for mark in chain.from_iterable(map(get_unpacked_marks, (func, *parents))):
         if mark.name != "xfail":
             continue
         conditions = (mark.kwargs["condition"],) if "condition" in mark.kwargs else mark.args
-        if not conditions or any(
-            eval(condition, {"os": os, "sys": sys, "platform": platform, **getattr(func, "__globals__", {})}) if isinstance(condition, str) else condition for condition in conditions
-        ):
-            return mark
+        reason = mark.kwargs.get("reason")
+        if not conditions:
+            return mark, reason or ""
+        for condition in conditions:
+            if isinstance(condition, str):
+                if eval(condition, {"os": os, "sys": sys, "platform": platform, **getattr(func, "__globals__", {})}):
+                    return mark, reason if reason is not None else f"condition: {condition}"
+            elif reason is None:
+                fail("xfail requires reason=STRING for boolean conditions", pytrace=False)
+            elif condition:
+                return mark, reason
+    return None, ""
 
 
-def _run_test(func: Callable[..., Any], fixtures: dict[str, Callable[[], Any]]):
-    mark = _xfail_mark(func)
-    reason = mark.kwargs.get("reason", "") if mark else ""
+def _matches_xfail(mark: Mark, exc: BaseException):
+    expected = mark.kwargs.get("raises")
+    if expected is None:
+        return True
+    if isinstance(expected, (type, tuple)):
+        return isinstance(exc, expected)
+    from pytest import RaisesExc, RaisesGroup
+
+    return isinstance(expected, (RaisesExc, RaisesGroup)) and expected.matches(exc)
+
+
+def _run_test(func: Callable[..., Any], fixtures: dict[str, Callable[[], Any]], *parents: object):
+    mark, reason = _xfail_mark(func, parents)
     if mark and not mark.kwargs.get("run", True):
-        xfail(f"[NOTRUN] {reason}")
+        return _MarkedOutcome(xfail.Exception(f"[NOTRUN] {reason}"))
 
+    sig = signature(func)
     try:
-        _call_test(func, fixtures, signature(func))
+        _call_test(func, fixtures, sig)
     except (exit.Exception, xfail.Exception):
         raise
-    except (Exception, fail.Exception) as exc:
-        if isinstance(exc, BaseExceptionGroup) and exc.subgroup(exit.Exception):
+    except (Exception, fail.Exception, BaseExceptionGroup) as exc:
+        if isinstance(exc, BaseExceptionGroup) and (exc.subgroup(exit.Exception) or exc.split((Exception, fail.Exception, skip.Exception))[1]):
             raise
-        expected_exception = mark.kwargs.get("raises") if mark else None
-        if mark and (expected_exception is None or isinstance(exc, expected_exception)):
-            xfail(reason)
+        if mark and _matches_xfail(mark, exc):
+            return _MarkedOutcome(xfail.Exception(reason))
         raise
 
     if mark:
         if mark.kwargs.get("strict", False):
-            fail(f"[XPASS(strict)] {reason}", pytrace=False)
-        return _Outcome.XPASS
-    return _Outcome.PASS
+            return _MarkedOutcome(fail.Exception(f"[XPASS(strict)] {reason}", pytrace=False))
+        return _MarkedOutcome()

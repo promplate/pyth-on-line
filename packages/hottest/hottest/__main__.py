@@ -21,8 +21,8 @@ def _collect_tests(rootdir: Path):
                 assert isinstance(module, ReactiveModule)
                 func = getattr(module, name)
                 if method_name is not None:
-                    func = getattr(func(), method_name)
-                return _run_test(func, fixtures)
+                    return _run_test(getattr(func(), method_name), fixtures, func, module)
+                return _run_test(func, fixtures, module)
 
             test_name = name if method_name is None else f"{name}.{method_name}"
             runner.add(f"{module.__name__}.{test_name}", _)

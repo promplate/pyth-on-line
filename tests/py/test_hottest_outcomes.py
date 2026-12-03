@@ -67,18 +67,36 @@ def test_cli_matches_pytest_and_retains_marked_outcomes(tmp_path):
         ("explicit", "@mark.xfail(raises=ValueError)", "xfail('explicit')"),
         ("tuple", "@mark.xfail(raises=(ValueError, TypeError))", "raise TypeError('expected')"),
         ("string_condition", "@mark.xfail('sys.version_info >= (3, 12)')", "assert False"),
+        ("missing_reason", "@mark.xfail(True)", "assert False"),
+        ("matcher", "@mark.xfail(raises=RaisesExc(ValueError, match='expected'))", "raise ValueError('expected')"),
+        ("group", "@mark.xfail(raises=RaisesGroup(ValueError))", "raise ExceptionGroup('group', [ValueError()])"),
+        ("grouped_fail", "@mark.xfail", "raise BaseExceptionGroup('group', [fail.Exception('expected')])"),
     ]
-    source = "from pytest import fail, mark, xfail\n"
+    source = "from pytest import RaisesExc, RaisesGroup, fail, mark, xfail\n"
     source += "\n\n".join(f"{decorator}\ndef test_{name}():\n{indent(body, '    ')}" for name, decorator, body in cases)
     (tmp_path / "test_sample.py").write_text(source, encoding="utf-8")
+    (tmp_path / "test_marks.py").write_text(
+        dedent("""\
+        from pytest import mark
+        pytestmark = mark.xfail(run=False)
+        def test_module(): raise KeyboardInterrupt('must not run')
+        @mark.xfail(strict=True, reason='class')
+        class TestMarks:
+            def test_class(self): pass
+            @mark.xfail(strict=False)
+            def test_method(self): pass
+        """),
+        encoding="utf-8",
+    )
     (tmp_path / "config.py").write_text("broken = True\n", encoding="utf-8")
     (tmp_path / "other.py").write_text("value = 0\n", encoding="utf-8")
     packages = Path(__file__).resolve().parents[2] / "packages"
     env = {**environ, "PYTHONPATH": pathsep.join(str(packages / name) for name in ("hottest", "hmr")), "NO_COLOR": "1", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
-    reference = run([executable, "-m", "pytest", "-q", "-rA", "--color=no", "test_sample.py"], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=15)
+    reference = run([executable, "-m", "pytest", "-q", "-rA", "--color=no"], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=15)
     assert reference.returncode == 1, reference.stdout + reference.stderr
     reference_outcomes = {
-        name: {"PASSED": "PASS", "FAILED": "FAIL"}.get(outcome, outcome) for outcome, name in findall(r"^(PASSED|FAILED|XFAIL|XPASS) test_sample\.py::(test_\w+)", reference.stdout, MULTILINE)
+        name.replace("::", "."): {"PASSED": "PASS", "FAILED": "FAIL", "ERROR": "FAIL"}.get(outcome, outcome)
+        for outcome, name in findall(r"^(PASSED|FAILED|ERROR|XFAIL|XPASS) test_\w+\.py::((?:\w+::)?test_\w+)", reference.stdout, MULTILINE)
     }
     script = dedent("""\
         from pathlib import Path
@@ -98,9 +116,9 @@ def test_cli_matches_pytest_and_retains_marked_outcomes(tmp_path):
     result = run([executable, "-c", script], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stdout + result.stderr
     frames = result.stdout.split("Last completed test results:")[1:]
-    outcomes = [dict(findall(r"^test_sample\.(test_\w+) (PASS|FAIL|XFAIL|XPASS) ", frame, MULTILINE)) for frame in frames]
+    outcomes = [dict(findall(r"^test_\w+\.([\w.]+) (PASS|FAIL|XFAIL|XPASS) ", frame, MULTILINE)) for frame in frames]
     assert outcomes == [reference_outcomes, reference_outcomes, reference_outcomes | {"test_matched": "XPASS"}]
-    cached = [set(findall(r"^test_sample\.(test_\w+) \w+ .* \(cached\)$", frame, MULTILINE)) for frame in frames]
+    cached = [set(findall(r"^test_\w+\.([\w.]+) \w+ .* \(cached\)$", frame, MULTILINE)) for frame in frames]
     assert cached == [set(), reference_outcomes.keys() - {"test_passed"}, reference_outcomes.keys() - {"test_matched"}]
-    for frame, xfailed, xpassed in zip(frames, (6, 6, 5), (1, 1, 2), strict=True):
-        assert f"1 passed, 4 failed, {xfailed} xfailed, {xpassed} xpassed;" in frame
+    for frame, xfailed, xpassed in zip(frames, (10, 10, 9), (2, 2, 3), strict=True):
+        assert f"1 passed, 6 failed, {xfailed} xfailed, {xpassed} xpassed;" in frame
