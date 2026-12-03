@@ -21,11 +21,21 @@ def _call_test(func: Callable[..., Any], fixtures: dict[str, Callable[[], Any]],
 
         def finalize(exc_type, exc, traceback):
             try:
-                return exit_fixture(fixture, None, None, None) if independent else exit_fixture(fixture, exc_type, exc, traceback)
+                suppressed = bool(exit_fixture(fixture, None, None, None) if independent else exit_fixture(fixture, exc_type, exc, traceback))
             except BaseException as error:
                 if stages is not None:
-                    stages.append(error)
+                    if not independent and exc is not None and stages[-1] is exc:
+                        stages[-1] = error
+                    else:
+                        stages.append(error)
                 raise
+            else:
+                if suppressed and not independent and exc is not None and stages is not None and stages[-1] is exc:
+                    if len(stages) == 1:
+                        stages[0] = None
+                    else:
+                        stages.pop()
+                return suppressed
 
         value = type(fixture).__enter__(fixture)
         stack.push(finalize)

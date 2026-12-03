@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext, suppress
 from os import environ, pathsep
 from pathlib import Path
 from re import MULTILINE, findall
@@ -57,23 +58,33 @@ def test_run_test_preserves_public_returns_and_exceptions(asynchronous, value, m
 
 
 @mark.parametrize("execute", [run_test, _run_test])
-def test_returned_context_manager_rolls_back_failed_test(execute):
+@mark.parametrize(
+    ("error", "suppress_error"),
+    [(ValueError("body failure"), False), (ValueError("body failure"), True), (ExceptionGroup("body failure", [ValueError("handled"), TypeError("unhandled")]), True)],
+)
+def test_returned_context_manager_preserves_rollback_and_suppression(execute, error, suppress_error):
     connection = connect(":memory:")
     try:
         connection.execute("CREATE TABLE sample (value)")
 
-        def body(connection):
+        def body(_guard, connection):
             connection.execute("INSERT INTO sample VALUES (1)")
-            raise ValueError("body failure")  # noqa: TRY003
+            raise error
 
-        with raises(ValueError, match="body failure"):
-            execute(body, {"connection": lambda: connection})
+        expected = error if not suppress_error else error.subgroup(TypeError) if isinstance(error, ExceptionGroup) else None
+        with raises(type(expected), match="body failure") if expected is not None else nullcontext() as caught:
+            execute(body, {"_guard": lambda: suppress(ValueError) if suppress_error else nullcontext(), "connection": lambda: connection})
+        if isinstance(expected, ExceptionGroup):
+            assert caught is not None and isinstance(caught.value, ExceptionGroup)
+            assert caught.value.exceptions == expected.exceptions
         assert connection.execute("SELECT COUNT(*) FROM sample").fetchone() == (0,)
     finally:
         connection.close()
 
 
 def test_cli_matches_pytest_and_retains_marked_outcomes(tmp_path):
+    suite = tmp_path / "tests"
+    suite.mkdir()
     cases = [
         ("passed", "", "from other import value\nassert value >= 0"),
         ("matched", "@mark.xfail(\"broken_backend and config.getoption('backend') == 'mock'\", raises=ValueError, reason='expected')", "if broken: raise ValueError('expected')"),
@@ -94,8 +105,8 @@ def test_cli_matches_pytest_and_retains_marked_outcomes(tmp_path):
     ]
     source = "from pytest import RaisesExc, RaisesGroup, fail, mark, xfail\nfunction_override = False\n"
     source += "\n\n".join(f"{decorator}\ndef test_{name}({'broken' if name == 'matched' else ''}):\n{indent(body, '    ')}" for name, decorator, body in cases)
-    (tmp_path / "test_sample.py").write_text(source, encoding="utf-8")
-    child = tmp_path / "test_child" / "test_deep"
+    (suite / "test_sample.py").write_text(source, encoding="utf-8")
+    child = suite / "test_child" / "test_deep"
     child.mkdir(parents=True)
     for directory in (child.parent, child):
         (directory / "conftest.py").write_text("def pytest_markeval_namespace(): return {'broken_backend': False}\n", encoding="utf-8")
@@ -113,22 +124,23 @@ def test_cli_matches_pytest_and_retains_marked_outcomes(tmp_path):
         encoding="utf-8",
     )
     (tmp_path / "pytest.ini").write_text("[pytest]\naddopts = --backend=mock\n", encoding="utf-8")
-    (tmp_path / "conftest.py").write_text(
-        "from pytest import StashKey, fixture\nready = StashKey[bool]()\n"
+    (suite / "state.py").write_text("from pytest import StashKey\nready = StashKey[bool]()\nconfigured = set()\n", encoding="utf-8")
+    (suite / "conftest.py").write_text(
+        "from pytest import fixture\nfrom state import configured, ready\n"
         "def pytest_addoption(parser): parser.addoption('--backend')\n"
-        "def pytest_configure(config): config.stash[ready] = True\n"
+        "def pytest_configure(config):\n    configured.add(__name__)\n    config.stash[ready] = True\n"
         "def pytest_markeval_namespace(config): return {'broken_backend': config.stash[ready], 'function_override': True}\n"
-        "enabled = True\n@fixture\ndef broken():\n    from conftest import enabled\n    return enabled\n",
+        "enabled = True\n@fixture\ndef broken():\n    from tests.conftest import enabled\n    assert __name__ in configured\n    return enabled\n",
         encoding="utf-8",
     )
-    (tmp_path / "other.py").write_text("value = 0\n", encoding="utf-8")
+    (suite / "other.py").write_text("value = 0\n", encoding="utf-8")
     packages = Path(__file__).resolve().parents[2] / "packages"
-    env = {**environ, "PYTHONPATH": pathsep.join(str(packages / name) for name in ("hottest", "hmr")), "NO_COLOR": "1", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
+    env = {**environ, "PYTHONPATH": pathsep.join(map(str, (packages / "hottest", packages / "hmr", suite))), "NO_COLOR": "1", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
     reference = run([executable, "-m", "pytest", "-q", "-rA", "--color=no", "--import-mode=importlib"], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=15)
     assert reference.returncode == 1, reference.stdout + reference.stderr
     reference_outcomes = {
         name.replace("::", "."): {"PASSED": "PASS", "FAILED": "FAIL", "ERROR": "FAIL"}.get(outcome, outcome)
-        for outcome, name in findall(r"^(PASSED|FAILED|ERROR|XFAIL|XPASS) (?:test_\w+/)*test_\w+\.py::((?:\w+::)?test_\w+)", reference.stdout, MULTILINE)
+        for outcome, name in findall(r"^(PASSED|FAILED|ERROR|XFAIL|XPASS) (?:\w+/)*test_\w+\.py::((?:\w+::)?test_\w+)", reference.stdout, MULTILINE)
     }
     script = dedent("""\
         from pathlib import Path
@@ -137,8 +149,9 @@ def test_cli_matches_pytest_and_retains_marked_outcomes(tmp_path):
         from hottest.__main__ import main
 
         def watch(*args, **kwargs):
-            for filename, source in (("other.py", "value = 1\\n"), ("conftest.py", Path("conftest.py").read_text().replace("enabled = True", "enabled = False"))):
-                file = Path(filename).resolve()
+            conftest = Path("tests/conftest.py").read_text().replace("enabled = True", "enabled = False")
+            for filename, source in (("other.py", "value = 1\\n"), ("conftest.py", conftest), ("conftest.py", conftest.replace("'broken_backend': config.stash[ready]", "'broken_backend': False"))):
+                file = Path("tests", filename).resolve()
                 file.write_text(source, encoding="utf-8")
                 yield {(Change.modified, str(file))}
 
@@ -149,11 +162,12 @@ def test_cli_matches_pytest_and_retains_marked_outcomes(tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
     frames = result.stdout.split("Last completed test results:")[1:]
     outcomes = [dict(findall(r"^(?:test_\w+\.)+([\w.]+) (PASS|FAIL|XFAIL|XPASS) ", frame, MULTILINE)) for frame in frames]
-    assert outcomes == [reference_outcomes, reference_outcomes, reference_outcomes | {"test_matched": "XPASS"}]
+    assert outcomes == [reference_outcomes, reference_outcomes, reference_outcomes | {"test_matched": "XPASS"}, reference_outcomes | {"test_matched": "PASS"}]
     cached = [set(findall(r"^(?:test_\w+\.)+([\w.]+) \w+ .* \(cached\)$", frame, MULTILINE)) for frame in frames]
-    assert cached == [set(), reference_outcomes.keys() - {"test_passed"}, reference_outcomes.keys() - {"test_matched"}]
-    for frame, xfailed, xpassed in zip(frames, (10, 10, 9), (2, 2, 3), strict=True):
-        assert f"1 passed, 6 failed, {xfailed} xfailed, {xpassed} xpassed;" in frame
+    namespace_consumers = {"test_matched", "test_string_condition", "TestMarks.test_method"}
+    assert cached == [set(), reference_outcomes.keys() - {"test_passed"}, reference_outcomes.keys() - namespace_consumers, reference_outcomes.keys() - namespace_consumers]
+    for frame, passed, xfailed, xpassed in zip(frames, (1, 1, 1, 2), (10, 10, 9, 9), (2, 2, 3, 2), strict=True):
+        assert f"{passed} passed, 6 failed, {xfailed} xfailed, {xpassed} xpassed;" in frame
 
 
 @mark.parametrize(

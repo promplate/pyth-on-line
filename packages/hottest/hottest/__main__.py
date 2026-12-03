@@ -1,4 +1,6 @@
 import sys
+from functools import wraps
+from inspect import isgeneratorfunction
 from pathlib import Path
 from types import ModuleType
 from typing import override
@@ -14,6 +16,23 @@ from .run import _run_test
 from .runner import TestRunner
 
 
+def _reactive_hook(module: ReactiveModule, name: str):
+    original = getattr(module, name)
+    if isgeneratorfunction(original):
+
+        @wraps(original)
+        def wrapper(*args, **kwargs):
+            return (yield from getattr(module, name)(*args, **kwargs))
+
+        return wrapper
+
+    @wraps(original)
+    def hook(*args, **kwargs):
+        return getattr(module, name)(*args, **kwargs)
+
+    return hook
+
+
 def _read_pytest_config(rootdir: Path):
     config = get_config()
     register = config.pluginmanager.register
@@ -22,6 +41,7 @@ def _read_pytest_config(rootdir: Path):
         if isinstance(plugin, ReactiveModule):
             snapshot = ModuleType(plugin.__name__)
             snapshot.__dict__.update(plugin.__dict__)
+            snapshot.__dict__.update({attribute: _reactive_hook(plugin, attribute) for attribute in snapshot.__dict__ if config.pluginmanager.parse_hookimpl_opts(snapshot, attribute) is not None})
             plugin = snapshot
         return register(plugin, name)
 
@@ -37,12 +57,18 @@ def _read_pytest_config(rootdir: Path):
 def _collect_tests(rootdir: Path, config: Config):
     runner = TestRunner()
     try:
-        fixtures = find_fixtures(rootdir)
         manager = config.pluginmanager
+        for conftest in rootdir.rglob("conftest.py"):
+            if ".venv" not in conftest.parts and "site-packages" not in conftest.parts:
+                manager._loadconftestmodules(conftest, config.option.importmode, config.rootpath, consider_namespace_packages=config.getini("consider_namespace_packages"))  # noqa: SLF001
+        for module in manager._conftest_plugins:  # noqa: SLF001
+            file = Path(getattr(module, "__file__"))
+            if file.is_relative_to(rootdir):
+                sys.modules[file.relative_to(rootdir).with_suffix("").as_posix().replace("/", ".")] = module
+        fixtures = find_fixtures(rootdir)
 
         for module, name, method_name in _find_test_targets(rootdir):
             test_path = Path(getattr(module, "__file__"))
-            manager._loadconftestmodules(test_path, config.option.importmode, config.rootpath, consider_namespace_packages=config.getini("consider_namespace_packages"))  # noqa: SLF001
 
             def _(module=module, name=name, method_name=method_name, test_path=test_path):
                 assert isinstance(module, ReactiveModule)
