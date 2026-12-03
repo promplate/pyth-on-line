@@ -8,6 +8,7 @@ from textwrap import dedent, indent
 
 from hottest import run_test
 from pytest import exit, fail, mark, raises, skip, xfail
+from test_hottest_runner import run_cli
 
 
 @mark.parametrize("asynchronous", [False, True])
@@ -122,3 +123,70 @@ def test_cli_matches_pytest_and_retains_marked_outcomes(tmp_path):
     assert cached == [set(), reference_outcomes.keys() - {"test_passed"}, reference_outcomes.keys() - {"test_matched"}]
     for frame, xfailed, xpassed in zip(frames, (10, 10, 9), (2, 2, 3), strict=True):
         assert f"1 passed, 6 failed, {xfailed} xfailed, {xpassed} xpassed;" in frame
+
+
+@mark.parametrize(
+    ("body", "teardown", "marker", "expected", "detail"),
+    [
+        ("raise TypeError('body failure')", "fail('teardown failure')", "raises=fail.Exception", "FAIL", "TypeError: body failure"),
+        ("raise ValueError('body failure')", "raise ValueError('teardown failure')", "raises=ValueError", "XFAIL", ""),
+        ("pass", "raise ValueError('teardown failure')", "raises=ValueError, strict=True, reason='must fail'", "FAIL", "[XPASS(strict)] must fail"),
+    ],
+)
+def test_cli_teardown_preserves_call_outcome(tmp_path, body, teardown, marker, expected, detail):
+    (tmp_path / "test_phases.py").write_text(
+        f"from pytest import fail, fixture, mark\n@fixture\ndef cleanup():\n    try:\n        yield\n    finally:\n        {teardown}\n@mark.xfail({marker})\ndef test_call(cleanup):\n    {body}\n",
+        encoding="utf-8",
+    )
+    reference = run(
+        [executable, "-m", "pytest", "-q", "-rA", "--color=no", "test_phases.py"],
+        cwd=tmp_path,
+        env={**environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert reference.returncode == (1 if expected == "FAIL" else 0), reference.stdout + reference.stderr
+    phases = findall(r"^(FAILED|ERROR|XFAIL) test_phases\.py::test_call", reference.stdout, MULTILINE)
+    assert ("FAIL" if {"FAILED", "ERROR"}.intersection(phases) else "XFAIL" if phases else "PASS") == expected
+    result = run_cli("import watchfiles\nfrom hottest.__main__ import main\nwatchfiles.watch = lambda *args, **kwargs: ()\nmain()", tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert findall(r"^test_phases\.test_call (FAIL|XFAIL) ", result.stdout, MULTILINE) == [expected]
+    if detail:
+        assert detail in result.stdout
+
+
+@mark.parametrize(
+    ("filename", "settings"),
+    [
+        ("pytest.ini", "[pytest]\nxfail_strict = true\n"),
+        ("pytest.ini", "[pytest]\nstrict_xfail = true\n"),
+        ("pytest.ini", "[pytest]\nstrict = true\n"),
+        ("pytest.ini", "[pytest]\nstrict = true\nstrict_xfail = false\n"),
+        ("pyproject.toml", "[tool.pytest]\nstrict_xfail = true\n"),
+    ],
+)
+def test_cli_uses_pytest_xfail_config(tmp_path, filename, settings):
+    (tmp_path / filename).write_text(settings, encoding="utf-8")
+    (tmp_path / "test_config.py").write_text(
+        dedent("""\
+        from pytest import mark
+        @mark.xfail
+        def test_default(): pass
+        @mark.xfail(strict=None)
+        def test_none(): pass
+        @mark.xfail(strict=False)
+        def test_optout(): pass
+        @mark.xfail(strict=True)
+        def test_strict(): pass
+        @mark.xfail("config.getini('xfail_strict') is not None and not config.getoption('--runxfail')")
+        def test_condition(): assert False
+        """),
+        encoding="utf-8",
+    )
+    reference = run_cli("from pytest import main\nraise SystemExit(main(['-q', '-rA', '--color=no', '--disable-plugin-autoload']))", tmp_path)
+    assert reference.returncode == 1, reference.stdout + reference.stderr
+    expected = {name: "FAIL" if outcome == "FAILED" else outcome for outcome, name in findall(r"^(FAILED|XFAIL|XPASS) test_config\.py::(test_\w+)", reference.stdout, MULTILINE)}
+    result = run_cli("import watchfiles\nfrom hottest.__main__ import main\nwatchfiles.watch = lambda *args, **kwargs: ()\nmain()", tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert dict(findall(r"^test_config\.(test_\w+) (FAIL|XFAIL|XPASS) ", result.stdout, MULTILINE)) == expected

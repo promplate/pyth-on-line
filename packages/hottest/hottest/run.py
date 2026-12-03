@@ -10,20 +10,29 @@ from itertools import chain
 from typing import Any, Literal
 
 from _pytest.mark.structures import get_unpacked_marks
-from pytest import Mark, exit, fail, skip, xfail
+from pytest import Config, Mark, exit, fail, skip, xfail
 
 
-def _call_test(func: Callable[..., Any], fixtures: dict[str, Callable[[], Any]], sig: Signature):
+def _call_test(func: Callable[..., Any], fixtures: dict[str, Callable[[], Any]], sig: Signature, stages: list[BaseException | None] | None = None):
     kwargs = {}
 
     with ExitStack() as stack:
-        for param in sig.parameters.values():
-            if param.name in fixtures and param.default is param.empty:
-                fixture = kwargs[param.name] = fixtures[param.name]()
-                if hasattr(fixture, "__enter__") and hasattr(fixture, "__exit__"):
-                    kwargs[param.name] = stack.enter_context(fixture)
-        ret = func(**kwargs)
-        return run(ret) if iscoroutine(ret) else ret
+        try:
+            for param in sig.parameters.values():
+                if param.name in fixtures and param.default is param.empty:
+                    fixture = kwargs[param.name] = fixtures[param.name]()
+                    if hasattr(fixture, "__enter__") and hasattr(fixture, "__exit__"):
+                        kwargs[param.name] = stack.enter_context(fixture)
+            ret = func(**kwargs)
+            ret = run(ret) if iscoroutine(ret) else ret
+        except BaseException as exc:
+            if stages is not None:
+                stages.append(exc)
+            raise
+        else:
+            if stages is not None:
+                stages.append(None)
+            return ret
 
 
 def run_test(func: Callable[..., Any], fixtures: dict[str, Callable[[], Any]]):
@@ -58,7 +67,7 @@ class _MarkedOutcome:
         return "XPASS"
 
 
-def _xfail_mark(func: Callable[..., Any], parents: tuple[object, ...]):
+def _xfail_mark(func: Callable[..., Any], parents: tuple[object, ...], config: Config | None):
     for mark in chain.from_iterable(map(get_unpacked_marks, (func, *parents))):
         if mark.name != "xfail":
             continue
@@ -68,7 +77,7 @@ def _xfail_mark(func: Callable[..., Any], parents: tuple[object, ...]):
             return mark, reason or ""
         for condition in conditions:
             if isinstance(condition, str):
-                if eval(condition, {"os": os, "sys": sys, "platform": platform, **getattr(func, "__globals__", {})}):
+                if eval(condition, {"os": os, "sys": sys, "platform": platform, "config": config, **getattr(func, "__globals__", {})}):
                     return mark, reason if reason is not None else f"condition: {condition}"
             elif reason is None:
                 fail("xfail requires reason=STRING for boolean conditions", pytrace=False)
@@ -78,6 +87,13 @@ def _xfail_mark(func: Callable[..., Any], parents: tuple[object, ...]):
 
 
 def _matches_xfail(mark: Mark, exc: BaseException):
+    if isinstance(exc, (exit.Exception, skip.Exception, xfail.Exception)):
+        return False
+    if isinstance(exc, BaseExceptionGroup):
+        if exc.subgroup(exit.Exception) or exc.split((Exception, fail.Exception, skip.Exception))[1]:
+            return False
+    elif not isinstance(exc, (Exception, fail.Exception)):
+        return False
     expected = mark.kwargs.get("raises")
     if expected is None:
         return True
@@ -88,24 +104,37 @@ def _matches_xfail(mark: Mark, exc: BaseException):
     return isinstance(expected, (RaisesExc, RaisesGroup)) and expected.matches(exc)
 
 
-def _run_test(func: Callable[..., Any], fixtures: dict[str, Callable[[], Any]], *parents: object):
-    mark, reason = _xfail_mark(func, parents)
+def _run_test(func: Callable[..., Any], fixtures: dict[str, Callable[[], Any]], *parents: object, config: Config | None = None):
+    mark, reason = _xfail_mark(func, parents, config)
     if mark and not mark.kwargs.get("run", True):
         return _MarkedOutcome(xfail.Exception(f"[NOTRUN] {reason}"))
 
     sig = signature(func)
+    stages: list[BaseException | None] = []
     try:
-        _call_test(func, fixtures, sig)
-    except (exit.Exception, xfail.Exception):
-        raise
-    except (Exception, fail.Exception, BaseExceptionGroup) as exc:
-        if isinstance(exc, BaseExceptionGroup) and (exc.subgroup(exit.Exception) or exc.split((Exception, fail.Exception, skip.Exception))[1]):
-            raise
-        if mark and _matches_xfail(mark, exc):
-            return _MarkedOutcome(xfail.Exception(reason))
-        raise
+        _call_test(func, fixtures, sig, stages)
+    except BaseException as exc:
+        if not stages or stages[-1] is not exc:
+            stages.append(exc)
+
+    errors = [exc for exc in stages if exc is not None and (mark is None or not _matches_xfail(mark, exc))]
+    failures = [exc for exc in errors if not isinstance(exc, (skip.Exception, xfail.Exception))]
+    if len(failures) == 1:
+        raise failures[0]
+    if failures:
+        raise BaseExceptionGroup("test and fixture failures", failures)  # noqa: TRY003
 
     if mark:
-        if mark.kwargs.get("strict", False):
+        strict = mark.kwargs.get("strict")
+        if strict is None and config is not None:
+            strict = config.getini("strict_xfail")
+            if strict is None:
+                strict = config.getini("strict")
+        if stages[0] is None and strict:
             return _MarkedOutcome(fail.Exception(f"[XPASS(strict)] {reason}", pytrace=False))
+    if errors:
+        raise errors[0]
+    if any(exc is not None for exc in stages):
+        return _MarkedOutcome(xfail.Exception(reason))
+    if mark:
         return _MarkedOutcome()

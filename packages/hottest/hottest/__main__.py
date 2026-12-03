@@ -2,6 +2,8 @@ import sys
 from pathlib import Path
 from typing import override
 
+from pytest import Config, PytestPluginManager
+
 from . import find_fixtures, find_test_root
 from ._vendored_reactivity.hmr.core import ReactiveModule, SyncReloader
 from ._vendored_reactivity.hmr.hooks import call_post_reload_hooks, call_pre_reload_hooks
@@ -10,9 +12,24 @@ from .run import _run_test
 from .runner import TestRunner
 
 
+def _read_pytest_config(rootdir: Path):
+    manager = PytestPluginManager()
+    config = Config(manager)
+    for name in ("main", "helpconfig", "skipping"):
+        manager.import_plugin(name)
+    config.option.disable_plugin_autoload = True
+    config.option.noconftest = True
+    try:
+        config.parse([str(rootdir)], addopts=False)
+    finally:
+        config._ensure_unconfigure()  # noqa: SLF001
+    return config
+
+
 def _collect_tests(rootdir: Path):
     runner = TestRunner()
     try:
+        config = _read_pytest_config(rootdir)
         fixtures = find_fixtures(rootdir)
 
         for module, name, method_name in _find_test_targets(rootdir):
@@ -21,8 +38,8 @@ def _collect_tests(rootdir: Path):
                 assert isinstance(module, ReactiveModule)
                 func = getattr(module, name)
                 if method_name is not None:
-                    return _run_test(getattr(func(), method_name), fixtures, func, module)
-                return _run_test(func, fixtures, module)
+                    return _run_test(getattr(func(), method_name), fixtures, func, module, config=config)
+                return _run_test(func, fixtures, module, config=config)
 
             test_name = name if method_name is None else f"{name}.{method_name}"
             runner.add(f"{module.__name__}.{test_name}", _)
