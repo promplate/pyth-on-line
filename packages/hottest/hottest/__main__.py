@@ -2,10 +2,11 @@ import sys
 from pathlib import Path
 from typing import override
 
-from . import find_fixtures, find_test_root, run_test
+from . import find_fixtures, find_test_root
 from ._vendored_reactivity.hmr.core import ReactiveModule, SyncReloader
 from ._vendored_reactivity.hmr.hooks import call_post_reload_hooks, call_pre_reload_hooks
 from .collect import _find_test_targets
+from .run import _run_test
 from .runner import TestRunner
 
 
@@ -21,7 +22,7 @@ def _collect_tests(rootdir: Path):
                 func = getattr(module, name)
                 if method_name is not None:
                     func = getattr(func(), method_name)
-                run_test(func, fixtures)
+                return _run_test(func, fixtures)
 
             test_name = name if method_name is None else f"{name}.{method_name}"
             runner.add(f"{module.__name__}.{test_name}", _)
