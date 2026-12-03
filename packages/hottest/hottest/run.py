@@ -16,12 +16,18 @@ from pytest import Config, Mark, exit, fail, skip, xfail
 def _call_test(func: Callable[..., Any], fixtures: dict[str, Callable[[], Any]], sig: Signature, stages: list[BaseException | None] | None = None):
     kwargs = {}
 
+    def record_exception(_exc_type, exc, _traceback):
+        if stages is not None and exc is not None and stages[-1] is not exc:
+            stages.append(exc)
+
     with ExitStack() as stack:
         try:
             for param in sig.parameters.values():
                 if param.name in fixtures and param.default is param.empty:
                     fixture = kwargs[param.name] = fixtures[param.name]()
                     if hasattr(fixture, "__enter__") and hasattr(fixture, "__exit__"):
+                        if stages is not None:
+                            stack.push(record_exception)
                         kwargs[param.name] = stack.enter_context(fixture)
             ret = func(**kwargs)
             ret = run(ret) if iscoroutine(ret) else ret
@@ -106,6 +112,9 @@ def _matches_xfail(mark: Mark, exc: BaseException):
 
 def _run_test(func: Callable[..., Any], fixtures: dict[str, Callable[[], Any]], *parents: object, config: Config | None = None):
     mark, reason = _xfail_mark(func, parents, config)
+    runxfail = config is not None and config.option.runxfail
+    if runxfail:
+        mark = None
     if mark and not mark.kwargs.get("run", True):
         return _MarkedOutcome(xfail.Exception(f"[NOTRUN] {reason}"))
 
@@ -116,6 +125,10 @@ def _run_test(func: Callable[..., Any], fixtures: dict[str, Callable[[], Any]], 
     except BaseException as exc:
         if not stages or stages[-1] is not exc:
             stages.append(exc)
+    if runxfail:
+        stages = [fail.Exception(exc.msg, pytrace=exc.pytrace).with_traceback(exc.__traceback__) if isinstance(exc, xfail.Exception) else exc for exc in stages]
+    if len(stages) > 2:
+        stages[1:] = [BaseExceptionGroup("fixture teardown failures", [exc for exc in stages[1:] if exc is not None])]
 
     errors = [exc for exc in stages if exc is not None and (mark is None or not _matches_xfail(mark, exc))]
     failures = [exc for exc in errors if not isinstance(exc, (skip.Exception, xfail.Exception))]

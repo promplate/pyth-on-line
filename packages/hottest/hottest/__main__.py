@@ -3,6 +3,8 @@ from pathlib import Path
 from typing import override
 
 from _pytest.config import get_config
+from _pytest.skipping import pytest_configure as configure_skipping
+from pytest import Config
 
 from . import find_fixtures, find_test_root
 from ._vendored_reactivity.hmr.core import ReactiveModule, SyncReloader
@@ -14,19 +16,17 @@ from .runner import TestRunner
 
 def _read_pytest_config(rootdir: Path):
     config = get_config()
-    config.option.disable_plugin_autoload = True
     config.option.noconftest = True
     try:
-        config.parse([str(rootdir)], addopts=False)
+        config.parse([str(rootdir)])
     finally:
         config._ensure_unconfigure()  # noqa: SLF001
     return config
 
 
-def _collect_tests(rootdir: Path):
+def _collect_tests(rootdir: Path, config: Config):
     runner = TestRunner()
     try:
-        config = _read_pytest_config(rootdir)
         fixtures = find_fixtures(rootdir)
 
         for module, name, method_name in _find_test_targets(rootdir):
@@ -53,7 +53,14 @@ class Reloader(SyncReloader):
         if str(rootdir) not in sys.path:
             sys.path.insert(0, str(rootdir))
         super().__init__("")
-        self.runner = _collect_tests(rootdir)
+        self.config = _read_pytest_config(rootdir)
+        try:
+            if self.config.option.runxfail:
+                configure_skipping(self.config)
+            self.runner = _collect_tests(rootdir, self.config)
+        except BaseException:
+            self.config._ensure_unconfigure()  # noqa: SLF001
+            raise
 
     @override
     def run_entry_file(self):
@@ -78,7 +85,10 @@ class Reloader(SyncReloader):
         except* KeyboardInterrupt:
             pass
         finally:
-            self.runner.dispose()
+            try:
+                self.runner.dispose()
+            finally:
+                self.config._ensure_unconfigure()  # noqa: SLF001
 
 
 def main():
