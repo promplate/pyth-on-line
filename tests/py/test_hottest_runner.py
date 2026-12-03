@@ -184,6 +184,49 @@ def run_cli(script, cwd):
     return run([executable, "-c", script], cwd=cwd, env=env, text=True, capture_output=True, timeout=15)
 
 
+def test_cli_cleans_up_yield_fixtures_after_failure(tmp_path):
+    (tmp_path / "test_example.py").write_text(
+        dedent("""\
+        from pathlib import Path
+        from pytest import fixture
+
+        @fixture
+        def resource():
+            file = Path("temporary")
+            file.touch()
+            yield file
+            file.unlink()
+
+        def test_body(resource):
+            assert resource.exists()
+            raise ValueError("body failed")
+        """),
+        encoding="utf-8",
+    )
+    result = run_cli("import watchfiles\nwatchfiles.watch = lambda *args, **kwargs: ()\nfrom hottest.__main__ import main\nmain()", tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "ValueError: body failed" in result.stdout
+    assert not (tmp_path / "temporary").exists()
+
+
+def test_discovered_yield_fixture_preserves_its_signature(tmp_path):
+    (tmp_path / "test_example.py").write_text("from pytest import fixture\n@fixture\ndef resource(label, *, suffix='!'):\n    yield label + suffix\n", encoding="utf-8")
+    result = run_cli(
+        dedent("""\
+        from inspect import signature
+        from pathlib import Path
+        from hottest import find_fixtures
+
+        resource = find_fixtures(Path.cwd())["resource"]
+        assert str(signature(resource)) == "(label, *, suffix='!')"
+        with resource("hello", suffix="?") as value:
+            assert value == "hello?"
+        """),
+        tmp_path,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_cli_collects_nested_tests_with_a_replaced_import_path(tmp_path):
     tests = tmp_path / "tests"
     tests.mkdir()
