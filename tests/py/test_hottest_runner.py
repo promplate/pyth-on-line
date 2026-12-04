@@ -1,3 +1,4 @@
+from functools import partial
 from json import loads
 from os import environ, pathsep
 from pathlib import Path
@@ -8,6 +9,7 @@ from textwrap import dedent, indent
 
 from hottest import run_test
 from hottest._vendored_reactivity.hmr.core import HMR_CONTEXT, ModuleNotReady
+from hottest.fixtures import _yield_fixture
 from hottest.runner import TestRunner as Runner
 from pytest import exit, fail, fixture, importorskip, mark, raises, skip, xfail
 
@@ -182,6 +184,111 @@ def run_cli(script, cwd):
     packages = Path(__file__).resolve().parents[2] / "packages"
     env = {**environ, "PYTHONPATH": pathsep.join(str(packages / name) for name in ("hottest", "hmr")), "NO_COLOR": "1"}
     return run([executable, "-c", script], cwd=cwd, env=env, text=True, capture_output=True, timeout=15)
+
+
+def test_cli_cleans_up_yield_fixtures_after_failure(tmp_path):
+    (tmp_path / "test_example.py").write_text(
+        dedent("""\
+        from pathlib import Path
+        from pytest import fixture
+
+        @fixture
+        def resource():
+            file = Path("temporary")
+            file.touch()
+            yield file
+            file.unlink()
+
+        def test_body(resource):
+            assert resource.exists()
+            raise ValueError("body failed")
+        """),
+        encoding="utf-8",
+    )
+    result = run_cli("import watchfiles\nwatchfiles.watch = lambda *args, **kwargs: ()\nfrom hottest.__main__ import main\nmain()", tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "ValueError: body failed" in result.stdout
+    assert not (tmp_path / "temporary").exists()
+
+
+def test_discovered_yield_fixture_preserves_its_signature(tmp_path):
+    (tmp_path / "test_example.py").write_text("from pytest import fixture\n@fixture\ndef resource(label, *, suffix='!'):\n    yield label + suffix\n", encoding="utf-8")
+    result = run_cli(
+        dedent("""\
+        from inspect import signature
+        from pathlib import Path
+        from hottest import find_fixtures
+
+        resource = find_fixtures(Path.cwd())["resource"]
+        assert str(signature(resource)) == "(label, *, suffix='!')"
+        with resource("hello", suffix="?") as value:
+            assert value == "hello?"
+        """),
+        tmp_path,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_yield_fixture_failures_are_retained_until_recovery(runner, capsys):
+    broken, other = HMR_CONTEXT.signal(True), HMR_CONTEXT.signal(0)
+    events = []
+    cleanup_error = OSError("cleanup failed")
+
+    @_yield_fixture
+    def resource(name):
+        yield name
+        events.append(name)
+        if broken.get():
+            raise cleanup_error
+
+    @mark.xfail(raises=OSError)
+    def attempt(outer, inner):
+        assert not broken.get(), f"body failed: {outer}, {inner}"
+
+    runner.add("broken", lambda: run_test(attempt, {name: partial(resource, name) for name in ("outer", "inner")}))
+    runner.add("other", other.get)
+    runner.run_pending()
+    report = capsys.readouterr().out
+    assert events == ["inner", "outer"]
+    assert "broken FAIL" in report
+    assert "AssertionError: body failed" in report
+    error = runner.results[runner.tests[0]].error
+    assert error is not None
+    assert "".join(error.format(chain=False)).count("OSError: cleanup failed") == 2
+
+    other.set(1)
+    runner.run_pending()
+    assert search(r"^broken FAIL .*\(cached\)$", capsys.readouterr().out, MULTILINE)
+    assert events == ["inner", "outer"]
+
+    broken.set(False)
+    runner.run_pending()
+    assert [result.outcome for result in runner.results.values()] == ["PASS", "PASS"]
+
+
+@mark.parametrize("error", [exit.Exception("stop watching", returncode=7), KeyboardInterrupt()])
+def test_yield_fixture_failure_does_not_cancel_an_exit(runner, capsys, error):
+    cleanup_error = OSError("cleanup failed")
+    calls = []
+
+    @_yield_fixture
+    def resource():
+        yield error
+        calls.append("cleanup")
+        raise cleanup_error
+
+    @mark.xfail(raises=OSError)
+    def stop(resource):
+        raise resource
+
+    runner.add("earlier", lambda: fail("already failed"))
+    runner.add("stop", lambda: run_test(stop, {"resource": resource}))
+    runner.add("later", lambda: calls.append("later"))
+    with raises(BaseExceptionGroup) as caught:
+        runner.run_pending()
+    assert caught.value.exceptions == (error, cleanup_error)
+    assert calls == ["cleanup"]
+    assert "earlier FAIL" in capsys.readouterr().out
 
 
 def test_cli_collects_nested_tests_with_a_replaced_import_path(tmp_path):
