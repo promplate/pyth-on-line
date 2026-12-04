@@ -177,7 +177,8 @@ def _run_test(func: Callable[..., Any], fixtures: dict[str, Callable[[], Any]], 
         mark = None
         stages = [fail.Exception(exc.msg, pytrace=exc.pytrace).with_traceback(exc.__traceback__) if isinstance(exc, xfail.Exception) else exc for exc in stages]
     if len(stages) > 2:
-        stages[1:] = [BaseExceptionGroup("fixture teardown failures", [exc for exc in stages[1:] if exc is not None])]
+        # Pytest lists teardown errors in fixture setup order.
+        stages[1:] = [BaseExceptionGroup("fixture teardown failures", [exc for exc in reversed(stages[1:]) if exc is not None])]
 
     errors = [exc for exc in stages if exc is not None and (mark is None or not _matches_xfail(mark, exc))]
     failures = [exc for exc in errors if not isinstance(exc, (skip.Exception, xfail.Exception))]
