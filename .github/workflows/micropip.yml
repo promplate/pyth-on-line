@@ -27,7 +27,7 @@ jobs:
     name: runtime (${{ matrix.version }})
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@v6
         with:
           node-version: 24
       - uses: actions/setup-python@v6
