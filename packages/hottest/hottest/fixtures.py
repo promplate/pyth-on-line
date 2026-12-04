@@ -33,22 +33,30 @@ builtin_fixtures = {"monkeypatch": monkeypatch, "recwarn": recwarn}
 def _yield_fixture(function):
     factory = contextmanager(function)
 
-    @wraps(function)
     @contextmanager
-    def fixture(*args, **kwargs):
+    def manage(*args, **kwargs):
         # Pytest resumes the generator normally even when the test raises.
         context = factory(*args, **kwargs)
         value = context.__enter__()
+        error = None
         try:
             yield value
-        except BaseException as error:
-            try:
-                context.__exit__(None, None, None)
-            except BaseException as teardown:
+        except BaseException as caught:
+            error = caught
+        try:
+            context.__exit__(None, None, None)
+        except BaseException as teardown:
+            if error is not None:
                 raise BaseExceptionGroup("test and fixture teardown failed", [error, teardown]) from None  # noqa: TRY003
             raise
-        else:
-            context.__exit__(None, None, None)
+        if error is not None:
+            raise error
+
+    @wraps(function)
+    def fixture(*args, **kwargs):
+        context = manage(*args, **kwargs)
+        setattr(context, "_hottest_yield_fixture", True)
+        return context
 
     return fixture
 

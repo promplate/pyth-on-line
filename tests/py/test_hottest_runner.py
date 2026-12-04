@@ -1,10 +1,11 @@
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from json import loads
 from os import environ, pathsep
 from pathlib import Path
 from re import MULTILINE, findall, search
 from subprocess import run
-from sys import executable
+from sys import exception, executable
 from textwrap import dedent, indent
 
 from hottest import run_test
@@ -229,10 +230,14 @@ def test_discovered_yield_fixture_preserves_its_signature(tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_yield_fixture_failures_are_retained_until_recovery(runner, capsys):
+@mark.parametrize(
+    ("body_type", "cleanup_type", "outcome"),
+    [(AssertionError, OSError, "FAIL"), (skip.Exception, skip.Exception, "SKIP"), (skip.Exception, OSError, "FAIL"), (AssertionError, skip.Exception, "FAIL")],
+)
+def test_yield_fixture_outcomes_are_retained_until_recovery(runner, capsys, body_type, cleanup_type, outcome):
     broken, other = HMR_CONTEXT.signal(True), HMR_CONTEXT.signal(0)
     events = []
-    cleanup_error = OSError("cleanup failed")
+    cleanup_error = cleanup_type("cleanup reason")
 
     @_yield_fixture
     def resource(name):
@@ -243,27 +248,86 @@ def test_yield_fixture_failures_are_retained_until_recovery(runner, capsys):
 
     @mark.xfail(raises=OSError)
     def attempt(outer, inner):
-        assert not broken.get(), f"body failed: {outer}, {inner}"
+        if broken.get():
+            reason = f"body reason: {outer}, {inner}"
+            raise body_type(reason)
 
     runner.add("broken", lambda: run_test(attempt, {name: partial(resource, name) for name in ("outer", "inner")}))
     runner.add("other", other.get)
     runner.run_pending()
     report = capsys.readouterr().out
     assert events == ["inner", "outer"]
-    assert "broken FAIL" in report
-    assert "AssertionError: body failed" in report
+    assert f"broken {outcome}" in report
+    assert f"{body_type.__name__}: body reason" in report
     error = runner.results[runner.tests[0]].error
     assert error is not None
-    assert "".join(error.format(chain=False)).count("OSError: cleanup failed") == 2
+    assert "".join(error.format(chain=False)).count(f"{cleanup_type.__name__}: cleanup reason") == 2
 
     other.set(1)
     runner.run_pending()
-    assert search(r"^broken FAIL .*\(cached\)$", capsys.readouterr().out, MULTILINE)
+    assert search(rf"^broken {outcome} .*\(cached\)$", capsys.readouterr().out, MULTILINE)
     assert events == ["inner", "outer"]
 
     broken.set(False)
     runner.run_pending()
     assert [result.outcome for result in runner.results.values()] == ["PASS", "PASS"]
+
+
+@mark.parametrize("asynchronous", [False, True])
+def test_yield_fixture_cleanup_has_no_active_body_exception(asynchronous):
+    seen = []
+
+    @_yield_fixture
+    def resource():
+        try:
+            yield ValueError("body failed")
+        finally:
+            seen.append(exception())
+            if exception() is not None:
+                raise
+
+    def body(resource):
+        raise resource
+
+    async def async_body(resource):
+        body(resource)
+
+    attempt = mark.xfail(raises=ValueError)(async_body if asynchronous else body)
+    # Keep asyncio.run from replacing pytest's event loop.
+    with ThreadPoolExecutor(1) as pool:
+        assert pool.submit(run_test, attempt, {"resource": partial(resource)}).result() is None
+    assert seen == [None]
+
+
+@mark.parametrize("asynchronous", [False, True])
+@mark.parametrize("suppress", [False, True])
+def test_context_manager_keeps_the_active_body_exception(asynchronous, suppress):
+    error = ValueError("body failed")
+    seen = []
+
+    class Transaction:
+        def __enter__(self):
+            return error
+
+        def __exit__(self, exc_type, exc, traceback):
+            seen.append((exc_type, exc, exception(), exc.__traceback__ is traceback))
+            return suppress
+
+    def body(transaction):
+        raise transaction
+
+    async def async_body(transaction):
+        body(transaction)
+
+    with ThreadPoolExecutor(1) as pool:
+        attempt = pool.submit(run_test, async_body if asynchronous else body, {"transaction": Transaction})
+        if suppress:
+            assert attempt.result() is None
+        else:
+            with raises(ValueError) as caught:
+                attempt.result()
+            assert caught.value is error
+    assert seen == [(ValueError, error, error, True)]
 
 
 @mark.parametrize("error", [exit.Exception("stop watching", returncode=7), KeyboardInterrupt()])
