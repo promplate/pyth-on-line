@@ -11,11 +11,12 @@ from termcolor import colored
 from ._context import install_context
 from ._vendored_reactivity.hmr.core import HMR_CONTEXT, ModuleNotReady, ensure_valid_sources
 from ._vendored_reactivity.primitives import BaseDerived, Effect, read_observer
+from .run import _MarkedOutcome
 
 
 @dataclass(frozen=True)
 class TestResult:
-    outcome: Literal["PASS", "FAIL", "SKIP", "XFAIL"]
+    outcome: Literal["PASS", "FAIL", "SKIP", "XFAIL", "XPASS"]
     duration: float
     error: TracebackException | None = None
 
@@ -43,8 +44,8 @@ class _Attempt:
             self.version += 1
 
 
-class TestTask(Effect[None]):
-    def __init__(self, name: str, run: Callable[[], None], enqueue: Callable[["TestTask"], None]):
+class TestTask(Effect[object]):
+    def __init__(self, name: str, run: Callable[[], object], enqueue: Callable[["TestTask"], None]):
         self.name = name
         self.enqueue = enqueue
         super().__init__(run, call_immediately=False, context=HMR_CONTEXT)
@@ -75,7 +76,7 @@ class TestRunner:
         self.running = False
         self._restore_context = install_context()
 
-    def add(self, name: str, run: Callable[[], None]):
+    def add(self, name: str, run: Callable[[], object]):
         task = TestTask(name, run, self.enqueue)
         self.tests.append(task)
         self.pending.add(task)
@@ -94,7 +95,8 @@ class TestRunner:
                 self.pending.remove(test)
                 start = perf_counter()
                 try:
-                    test.execute()
+                    returned = test.execute()
+                    outcome = returned.report() if isinstance(returned, _MarkedOutcome) else "PASS"
                 except ModuleNotReady:
                     self.pending.add(test)
                     continue
@@ -116,7 +118,7 @@ class TestRunner:
                     outcome = "SKIP" if isinstance(exc, skip.Exception) else "XFAIL" if isinstance(exc, xfail.Exception) else "FAIL"
                     result = TestResult(outcome, perf_counter() - start, TracebackException.from_exception(exc))
                 else:
-                    result = TestResult("PASS", perf_counter() - start)
+                    result = TestResult(outcome, perf_counter() - start)
                 if test.attempt.retry_source or test.attempt.blocked:
                     self.pending.add(test)
                 self.results[test] = result
@@ -127,7 +129,7 @@ class TestRunner:
 
     def render(self, completed: set[TestTask]):
         print("\nLast completed test results:")
-        colors = {"PASS": "green", "FAIL": "red", "SKIP": "yellow", "XFAIL": "yellow"}
+        colors = {"PASS": "green", "FAIL": "red", "SKIP": "yellow", "XFAIL": "yellow", "XPASS": "yellow"}
         for test in self.tests:
             if (result := self.results.get(test)) is None:
                 continue
@@ -140,7 +142,7 @@ class TestRunner:
 
         counts = Counter(result.outcome for result in self.results.values())
         summary = f"{counts['PASS']} passed, {counts['FAIL']} failed"
-        for outcome, label in (("SKIP", "skipped"), ("XFAIL", "xfailed")):
+        for outcome, label in (("SKIP", "skipped"), ("XFAIL", "xfailed"), ("XPASS", "xpassed")):
             if counts[outcome]:
                 summary += f", {counts[outcome]} {label}"
         print(f"{summary}; {len(completed)} ran this update", flush=True)

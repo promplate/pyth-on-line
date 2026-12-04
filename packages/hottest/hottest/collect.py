@@ -15,8 +15,12 @@ def find_test_root(dir_path: Path):
     return dir_path
 
 
+def _find_test_files(root_dir: Path):
+    return (*root_dir.rglob("test_*.py"), *root_dir.rglob("*_test.py"))
+
+
 def _find_test_targets(root_dir: Path):
-    for file in *root_dir.rglob("test_*.py"), *root_dir.rglob("*_test.py"):
+    for file in _find_test_files(root_dir):
         module_name = file.relative_to(root_dir).with_suffix("").as_posix().replace("/", ".")
         module = import_module(module_name)
 
