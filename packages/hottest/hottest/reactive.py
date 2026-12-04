@@ -458,10 +458,11 @@ class TestRef:
             if self.method:
                 obj = getattr(obj, self.method)
                 attributes, _ = _reachable_class_members(cls, obj)
-            fixtures = tuple((name, callable_signature(fixture)) for name, fixture in self.fixture_values(obj).items())
+            fixture_values = self.fixture_values(self.resolve() if self.method else obj)
+            fixtures = tuple((name, callable_signature(fixture)) for name, fixture in fixture_values.items())
             marks = _mark_signature(getattr(obj, "pytestmark", []))
             helpers = _reachable_class_members(cls, obj)[1] if self.method else []
-            dependencies = [obj, *helpers, *self.fixture_values(obj).values()]
+            dependencies = [obj, *helpers, *fixture_values.values()]
             classes = tuple(_referenced_class_signatures(dependency, cls) for dependency in dependencies)
             method = (type(getattr_static(cls, self.method)), tuple(_class_dependencies(cls, attributes))) if self.method else ()
             return callable_signature(obj), fixtures, marks, classes, method

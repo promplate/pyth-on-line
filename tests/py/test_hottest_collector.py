@@ -92,6 +92,12 @@ def test_reloader_runs_an_added_definition():
             "test_added PASS",
         ),
         (
+            "from pytest import fixture\n@fixture\ndef self(): return 1\nclass TestGroup:\n    def test_one(self): pass",
+            "return 1",
+            "return 2\ndef test_added(): pass",
+            "test_added PASS",
+        ),
+        (
             "class TestValues:\n    values = {'a': 1, 'b': 2}\n    def test_first(self): assert next(iter(self.values)) == 'a'",
             "'a': 1, 'b': 2",
             "'b': 2, 'a': 1",
