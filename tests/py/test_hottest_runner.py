@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from functools import partial
 from json import loads
 from os import environ, pathsep
@@ -302,7 +303,11 @@ def test_yield_fixture_cleanup_has_no_active_body_exception(asynchronous):
 @mark.parametrize("asynchronous", [False, True])
 @mark.parametrize("suppress", [False, True])
 def test_context_manager_keeps_the_active_body_exception(asynchronous, suppress):
-    error = ValueError("body failed")
+    @dataclass(frozen=True)
+    class BodyError(ValueError):
+        reason: str
+
+    error = BodyError("body failed")
     seen = []
 
     class Transaction:
@@ -327,7 +332,7 @@ def test_context_manager_keeps_the_active_body_exception(asynchronous, suppress)
             with raises(ValueError) as caught:
                 attempt.result()
             assert caught.value is error
-    assert seen == [(ValueError, error, error, True)]
+    assert seen == [(BodyError, error, error, True)]
 
 
 @mark.parametrize("error", [exit.Exception("stop watching", returncode=7), KeyboardInterrupt()])

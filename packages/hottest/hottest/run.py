@@ -15,8 +15,9 @@ def _exit_fixture(exit_fixture, fixture, exc_type, error, traceback):
     try:
         raise error  # noqa: TRY301
     except BaseException:
-        error.__traceback__ = traceback
-        error.__context__ = context
+        # Restore interpreter-managed state even for frozen exception classes.
+        BaseException.with_traceback(error, traceback)
+        vars(BaseException)["__context__"].__set__(error, context)
         return bool(exit_fixture(fixture, exc_type, error, traceback))
 
 
@@ -64,3 +65,6 @@ def run_test(func: Callable[..., Any], fixtures: dict[str, Callable[[], Any]]):
             raise
     else:
         return result
+    finally:
+        # The exception's traceback points back to this frame.
+        error = None
