@@ -113,7 +113,12 @@ class TestRunner:
                         if retry is not None:
                             self.pending.add(test)
                         exc = errors
-                    outcome = "SKIP" if isinstance(exc, skip.Exception) else "XFAIL" if isinstance(exc, xfail.Exception) else "FAIL"
+                    if isinstance(exc, skip.Exception) or (isinstance(exc, BaseExceptionGroup) and exc.split(skip.Exception)[1] is None):
+                        outcome = "SKIP"
+                    elif isinstance(exc, xfail.Exception):
+                        outcome = "XFAIL"
+                    else:
+                        outcome = "FAIL"
                     result = TestResult(outcome, perf_counter() - start, TracebackException.from_exception(exc))
                 else:
                     result = TestResult("PASS", perf_counter() - start)
@@ -135,7 +140,7 @@ class TestRunner:
             cached = " (cached)" if test not in completed else ""
             print(f"{test.name} {status} {result.duration:.3f}s{cached}")
             if result.error:
-                details = result.error.format() if result.outcome == "FAIL" else result.error.format_exception_only()
+                details = result.error.format() if result.outcome == "FAIL" or result.error.exceptions is not None else result.error.format_exception_only()
                 print("".join(details).rstrip())
 
         counts = Counter(result.outcome for result in self.results.values())
