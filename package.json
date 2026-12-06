@@ -36,7 +36,7 @@
     "@tmcp/transport-http": "^0.9.2",
     "@unocss/extractor-svelte": "~66.13.1",
     "@unocss/reset": "~66.13.1",
-    "bits-ui": "^2.23.0",
+    "bits-ui": "^2.24.0",
     "cheerio": "^1.2.0",
     "clsx": "^2.1.1",
     "cmdk-sv": "^0.0.19",
