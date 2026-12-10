@@ -24,7 +24,7 @@
     "@fontsource-variable/fira-code": "^5.3.1",
     "@fontsource-variable/inter": "^5.3.1",
     "@fontsource-variable/jetbrains-mono": "^5.3.1",
-    "@iconify/json": "^2.2.567",
+    "@iconify/json": "^2.2.568",
     "@joplin/turndown-plugin-gfm": "^1.0.71",
     "@lobehub/icons-static-svg": "^1.107.0",
     "@neodrag/svelte": "^2.3.3",
@@ -54,7 +54,7 @@
     "mdast-util-to-string": "^4.0.0",
     "micromark-extension-gfm": "^3.0.0",
     "monaco-editor-core": "^0.58.0",
-    "openai": "^7.71.0",
+    "openai": "^7.72.0",
     "paneforge": "^1.0.2",
     "pyodide": "314.0.7",
     "remark-inline-links": "^7.0.0",
@@ -85,7 +85,7 @@
     "eslint": "^10.16.0",
     "eslint-plugin-format": "^2.0.1",
     "eslint-plugin-svelte": "^3.24.1",
-    "rollup": "^4.70.1",
+    "rollup": "^4.70.2",
     "svelte-check": "^4.7.9",
     "typescript": "^6.0.3"
   }
