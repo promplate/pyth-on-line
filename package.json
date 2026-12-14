@@ -72,7 +72,7 @@
     "unist-util-visit": "^5.2.0",
     "unocss": "~66.14.0",
     "unzipit": "^2.1.1",
-    "vite": "^8.4.2"
+    "vite": "^8.4.3"
   },
   "devDependencies": {
     "@antfu/eslint-config": "^10.0.0",
