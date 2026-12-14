@@ -29,7 +29,7 @@
     "@lobehub/icons-static-svg": "^1.107.0",
     "@neodrag/svelte": "^2.3.3",
     "@shikijs/monaco": "^4.6.1",
-    "@sveltejs/adapter-auto": "^9.0.0",
+    "@sveltejs/adapter-auto": "^10.0.0",
     "@sveltejs/adapter-vercel": "^7.0.5",
     "@sveltejs/kit": "^3.5.2",
     "@sveltejs/vite-plugin-svelte": "^7.3.3",
