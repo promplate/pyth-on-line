@@ -54,7 +54,7 @@
     "mdast-util-to-string": "^4.0.0",
     "micromark-extension-gfm": "^3.0.0",
     "monaco-editor-core": "^0.58.0",
-    "openai": "^7.76.0",
+    "openai": "^7.77.0",
     "paneforge": "^1.0.2",
     "pyodide": "314.0.7",
     "remark-inline-links": "^7.0.0",
