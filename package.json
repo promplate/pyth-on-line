@@ -87,6 +87,6 @@
     "eslint-plugin-svelte": "^3.24.1",
     "rollup": "^5.2.1",
     "svelte-check": "^4.8.2",
-    "typescript": "^6.0.3"
+    "typescript": "^7.1.2"
   }
 }
