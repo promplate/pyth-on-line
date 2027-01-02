@@ -1,6 +1,14 @@
 name: javascript checks
 
-on: [push, pull_request, workflow_dispatch, workflow_call]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      revision:
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -13,6 +21,8 @@ jobs:
     runs-on: ${{ matrix.os }}-latest
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.revision }}
       - uses: oven-sh/setup-bun@v2
       - name: Install modules
         run: bun install
