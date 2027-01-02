@@ -12,6 +12,7 @@ jobs:
       contents: write
     outputs:
       updated: ${{ steps.set-output.outputs.updated }}
+      revision: ${{ steps.set-output.outputs.revision }}
     steps:
       - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
@@ -33,10 +34,15 @@ jobs:
       - name: Set output
         id: set-output
         if: steps.taze.outcome == 'failure'
-        run: echo "updated=true" >> $GITHUB_OUTPUT
+        run: |
+          revision=$(git rev-parse HEAD)
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+          echo "updated=true" >> "$GITHUB_OUTPUT"
   lint:
     needs: update
     permissions:
       contents: read
     uses: ./.github/workflows/js.yml
+    with:
+      revision: ${{ needs.update.outputs.revision }}
     if: needs.update.outputs.updated == 'true'
