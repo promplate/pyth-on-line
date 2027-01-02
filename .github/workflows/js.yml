@@ -13,9 +13,6 @@ jobs:
     runs-on: ${{ matrix.os }}-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Pull changes
-        run: git pull
-        continue-on-error: true
       - uses: oven-sh/setup-bun@v2
       - name: Install modules
         run: bun install
