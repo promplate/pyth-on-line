@@ -21,9 +21,9 @@
   },
   "dependencies": {
     "@ethercorps/sveltekit-og": "^4.4.2",
-    "@fontsource-variable/fira-code": "^6.0.1",
-    "@fontsource-variable/inter": "^6.0.2",
-    "@fontsource-variable/jetbrains-mono": "^6.0.2",
+    "@fontsource-variable/fira-code": "^6.0.2",
+    "@fontsource-variable/inter": "^6.0.3",
+    "@fontsource-variable/jetbrains-mono": "^6.0.3",
     "@iconify/json": "^2.2.575",
     "@joplin/turndown-plugin-gfm": "^1.0.73",
     "@lobehub/icons-static-svg": "^1.107.0",
