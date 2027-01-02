@@ -1,6 +1,14 @@
 name: javascript checks
 
-on: [push, pull_request, workflow_dispatch, workflow_call]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      revision:
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -14,10 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ${{ github.event_name == 'pull_request' && github.head_ref || github.ref }}
-      - name: Pull changes
-        run: git pull
-        continue-on-error: true
+          ref: ${{ inputs.revision }}
       - uses: oven-sh/setup-bun@v2
       - name: Install modules
         run: bun install
